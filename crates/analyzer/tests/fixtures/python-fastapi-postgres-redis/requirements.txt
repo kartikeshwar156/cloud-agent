@@ -1,0 +1,6 @@
+fastapi==0.115.0
+uvicorn[standard]==0.30.0
+SQLAlchemy==2.0.30
+psycopg2-binary==2.9.9  # postgres driver
+redis>=5
+-r requirements-dev.txt

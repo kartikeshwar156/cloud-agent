@@ -1,0 +1,99 @@
+//! Control plane HTTP API (default 127.0.0.1:8080). The CLI and the MCP server talk to this;
+//! this talks to host agents.
+//!
+//!   GET    /health
+//!   GET    /projects
+//!   POST   /projects                         {name, path}  -> analyze + register
+//!   GET    /projects/{name}
+//!   DELETE /projects/{name}
+//!   POST   /projects/{name}/analyze
+//!   POST   /projects/{name}/deploy           {start_command?, port?, vcpus?, mem_mib?}
+//!                                            -> 202 + queued deployment; a worker runs it
+//!   DELETE /projects/{name}/deploy           stop (and cancel queued deploys)
+//!   GET    /projects/{name}/deployments      history, newest first (?limit=20)
+//!   GET    /projects/{name}/deployments/{id}
+//!   GET    /projects/{name}/logs
+//!   POST   /admin/reconcile                  compare DB with host agents now
+//!
+//! State lives in Postgres (`CA_DATABASE_URL`); migrations in `migrations/` run on start.
+
+mod auth;
+pub mod config;
+pub mod db;
+pub mod deploy;
+pub mod error;
+pub mod hostagent;
+pub mod jobs;
+pub mod reconcile;
+pub mod routes;
+
+use std::sync::Arc;
+
+use anyhow::Result;
+use scheduler::{Host, Scheduler};
+use sqlx::PgPool;
+use tokio::sync::{Mutex, Notify};
+use tokio::task::JoinHandle;
+
+pub use config::Config;
+
+pub const LOCAL_HOST: &str = "local";
+
+#[derive(Clone)]
+pub struct AppState {
+    pub cfg: Arc<Config>,
+    pub db: PgPool,
+    pub scheduler: Arc<Mutex<Scheduler>>,
+    pub http: reqwest::Client,
+    /// Wakes an idle worker when a job is queued.
+    pub jobs_notify: Arc<Notify>,
+}
+
+/// A started control plane. Dropping it stops its background tasks.
+pub struct Running {
+    pub state: AppState,
+    tasks: Vec<JoinHandle<()>>,
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        for t in &self.tasks {
+            t.abort();
+        }
+    }
+}
+
+/// Connects to the database, migrates it, recovers interrupted jobs, reconciles with the
+/// host agents, and starts the job workers and the reconcile loop.
+pub async fn start(cfg: Config) -> Result<Running> {
+    let db = db::connect(&cfg.database_url).await?;
+
+    let local = Host {
+        name: LOCAL_HOST.into(),
+        agent_url: cfg.hostagent_url.clone(),
+        max_vms: 254,
+        running_vms: 0,
+    };
+    db::upsert_host(&db, &local.name, &local.agent_url, local.max_vms).await?;
+
+    let state = AppState {
+        cfg: Arc::new(cfg),
+        db,
+        scheduler: Arc::new(Mutex::new(Scheduler::new(vec![local]))),
+        http: reqwest::Client::new(),
+        jobs_notify: Arc::new(Notify::new()),
+    };
+
+    let recovered = jobs::recover_interrupted(&state.db).await?;
+    if recovered > 0 {
+        tracing::warn!(jobs = recovered, "re-queued jobs interrupted by the last shutdown");
+    }
+    match reconcile::run_once(&state).await {
+        Ok(r) => tracing::info!(report = ?r, "startup reconcile"),
+        Err(e) => tracing::warn!(error = %format!("{e:#}"), "startup reconcile failed"),
+    }
+
+    let mut tasks = jobs::spawn_workers(&state);
+    tasks.push(reconcile::spawn_loop(&state));
+    Ok(Running { state, tasks })
+}

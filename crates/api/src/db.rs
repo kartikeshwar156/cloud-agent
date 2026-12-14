@@ -1,0 +1,360 @@
+//! All SQL for control-plane state. Queries are checked at runtime (no DB needed to compile).
+
+use std::collections::HashMap;
+
+use anyhow::{Context, Result};
+use proto::{DeployRequest, Deployment, DeploymentStatus, Manifest, Project, ServiceStatus, VmInfo};
+use sqlx::postgres::PgPoolOptions;
+use sqlx::types::Json;
+use sqlx::{FromRow, PgPool};
+
+pub async fn connect(url: &str) -> Result<PgPool> {
+    let pool = PgPoolOptions::new()
+        .max_connections(10)
+        .connect(url)
+        .await
+        .context("connecting to the control-plane database (CA_DATABASE_URL)")?;
+    sqlx::migrate!("./migrations")
+        .run(&pool)
+        .await
+        .context("running database migrations")?;
+    Ok(pool)
+}
+
+// ---------------------------------------------------------------- rows
+
+#[derive(FromRow)]
+struct ProjectRow {
+    name: String,
+    source: String,
+    manifest: Json<Manifest>,
+    current_deployment: Option<String>,
+}
+
+const DEPLOYMENT_COLUMNS: &str = "id, project, status, request, host, vm, internal_url, public_url, \
+     services, error, extract(epoch from created_at)::bigint AS created_at_unix, \
+     extract(epoch from updated_at)::bigint AS updated_at_unix";
+
+#[derive(FromRow)]
+pub struct DeploymentRow {
+    pub id: String,
+    pub project: String,
+    pub status: String,
+    pub request: Json<DeployRequest>,
+    pub host: Option<String>,
+    pub vm: Option<Json<VmInfo>>,
+    pub internal_url: Option<String>,
+    pub public_url: Option<String>,
+    pub services: Json<Vec<ServiceStatus>>,
+    pub error: Option<String>,
+    pub created_at_unix: i64,
+    pub updated_at_unix: i64,
+}
+
+impl DeploymentRow {
+    pub fn status(&self) -> DeploymentStatus {
+        // Only this module writes the column, always from `DeploymentStatus::as_str`.
+        DeploymentStatus::parse(&self.status).unwrap_or(DeploymentStatus::Failed)
+    }
+
+    pub fn into_deployment(self) -> Deployment {
+        let status = self.status();
+        Deployment {
+            id: self.id,
+            project: self.project,
+            status,
+            error: self.error,
+            host: self.host,
+            vm: self.vm.map(|v| v.0),
+            internal_url: self.internal_url,
+            public_url: self.public_url,
+            services: self.services.0,
+            created_at_unix: self.created_at_unix.max(0) as u64,
+            updated_at_unix: self.updated_at_unix.max(0) as u64,
+        }
+    }
+}
+
+// ---------------------------------------------------------------- hosts
+
+pub async fn upsert_host(db: &PgPool, name: &str, agent_url: &str, max_vms: u32) -> Result<()> {
+    sqlx::query(
+        "INSERT INTO hosts (name, agent_url, max_vms) VALUES ($1, $2, $3)
+         ON CONFLICT (name) DO UPDATE SET agent_url = EXCLUDED.agent_url, max_vms = EXCLUDED.max_vms",
+    )
+    .bind(name)
+    .bind(agent_url)
+    .bind(max_vms as i32)
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
+pub async fn touch_host(db: &PgPool, name: &str) -> Result<()> {
+    sqlx::query("UPDATE hosts SET last_seen = now() WHERE name = $1")
+        .bind(name)
+        .execute(db)
+        .await?;
+    Ok(())
+}
+
+// ---------------------------------------------------------------- projects
+
+/// Returns false if a project with that name already exists.
+pub async fn insert_project(db: &PgPool, name: &str, source: &str, manifest: &Manifest) -> Result<bool> {
+    let done = sqlx::query(
+        "INSERT INTO projects (name, source, manifest) VALUES ($1, $2, $3) ON CONFLICT (name) DO NOTHING",
+    )
+    .bind(name)
+    .bind(source)
+    .bind(Json(manifest))
+    .execute(db)
+    .await?;
+    Ok(done.rows_affected() == 1)
+}
+
+pub async fn list_projects(db: &PgPool) -> Result<Vec<Project>> {
+    let rows: Vec<ProjectRow> = sqlx::query_as(
+        "SELECT name, source, manifest, current_deployment FROM projects ORDER BY name",
+    )
+    .fetch_all(db)
+    .await?;
+    let ids: Vec<String> = rows.iter().filter_map(|r| r.current_deployment.clone()).collect();
+    let deployments: Vec<DeploymentRow> =
+        sqlx::query_as(&format!("SELECT {DEPLOYMENT_COLUMNS} FROM deployments WHERE id = ANY($1)"))
+            .bind(&ids)
+            .fetch_all(db)
+            .await?;
+    let mut by_id: HashMap<String, Deployment> = deployments
+        .into_iter()
+        .map(|d| (d.id.clone(), d.into_deployment()))
+        .collect();
+    Ok(rows
+        .into_iter()
+        .map(|r| {
+            let deployment = r.current_deployment.as_ref().and_then(|id| by_id.remove(id));
+            to_project(r, deployment)
+        })
+        .collect())
+}
+
+pub async fn get_project(db: &PgPool, name: &str) -> Result<Option<Project>> {
+    let row: Option<ProjectRow> = sqlx::query_as(
+        "SELECT name, source, manifest, current_deployment FROM projects WHERE name = $1",
+    )
+    .bind(name)
+    .fetch_optional(db)
+    .await?;
+    let Some(row) = row else { return Ok(None) };
+    let deployment = match &row.current_deployment {
+        Some(id) => get_deployment(db, id).await?.map(DeploymentRow::into_deployment),
+        None => None,
+    };
+    Ok(Some(to_project(row, deployment)))
+}
+
+fn to_project(r: ProjectRow, deployment: Option<Deployment>) -> Project {
+    Project {
+        name: r.name,
+        path: r.source,
+        manifest: r.manifest.0,
+        deployment,
+    }
+}
+
+pub async fn update_manifest(db: &PgPool, name: &str, manifest: &Manifest) -> Result<()> {
+    sqlx::query("UPDATE projects SET manifest = $2 WHERE name = $1")
+        .bind(name)
+        .bind(Json(manifest))
+        .execute(db)
+        .await?;
+    Ok(())
+}
+
+pub async fn set_current_deployment(db: &PgPool, project: &str, id: Option<&str>) -> Result<()> {
+    sqlx::query("UPDATE projects SET current_deployment = $2 WHERE name = $1")
+        .bind(project)
+        .bind(id)
+        .execute(db)
+        .await?;
+    Ok(())
+}
+
+/// Clears the project's current deployment only if it is still `id`.
+pub async fn clear_current_if(db: &PgPool, project: &str, id: &str) -> Result<()> {
+    sqlx::query("UPDATE projects SET current_deployment = NULL WHERE name = $1 AND current_deployment = $2")
+        .bind(project)
+        .bind(id)
+        .execute(db)
+        .await?;
+    Ok(())
+}
+
+/// Deletes the project with its deployment history, service records and unfinished jobs.
+pub async fn delete_project(db: &PgPool, name: &str) -> Result<()> {
+    let mut tx = db.begin().await?;
+    sqlx::query("UPDATE projects SET current_deployment = NULL WHERE name = $1")
+        .bind(name)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("DELETE FROM jobs WHERE project = $1 AND state = 'queued'")
+        .bind(name)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("DELETE FROM projects WHERE name = $1")
+        .bind(name)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+// ---------------------------------------------------------------- deployments
+
+pub async fn get_deployment(db: &PgPool, id: &str) -> Result<Option<DeploymentRow>> {
+    Ok(sqlx::query_as(&format!("SELECT {DEPLOYMENT_COLUMNS} FROM deployments WHERE id = $1"))
+        .bind(id)
+        .fetch_optional(db)
+        .await?)
+}
+
+/// Newest first.
+pub async fn list_deployments(db: &PgPool, project: &str, limit: i64) -> Result<Vec<Deployment>> {
+    let rows: Vec<DeploymentRow> = sqlx::query_as(&format!(
+        "SELECT {DEPLOYMENT_COLUMNS} FROM deployments WHERE project = $1
+         ORDER BY created_at DESC, id DESC LIMIT $2"
+    ))
+    .bind(project)
+    .bind(limit)
+    .fetch_all(db)
+    .await?;
+    Ok(rows.into_iter().map(DeploymentRow::into_deployment).collect())
+}
+
+/// Most recent deployment of a project that has (or had) a VM; used for logs.
+pub async fn latest_deployment_with_vm(db: &PgPool, project: &str) -> Result<Option<DeploymentRow>> {
+    Ok(sqlx::query_as(&format!(
+        "SELECT {DEPLOYMENT_COLUMNS} FROM deployments WHERE project = $1 AND vm IS NOT NULL
+         ORDER BY created_at DESC, id DESC LIMIT 1"
+    ))
+    .bind(project)
+    .fetch_optional(db)
+    .await?)
+}
+
+/// Deployments whose rows matter to reconciliation: those that should have a live VM.
+pub async fn deployments_in_status(db: &PgPool, statuses: &[DeploymentStatus]) -> Result<Vec<DeploymentRow>> {
+    let names: Vec<&str> = statuses.iter().map(|s| s.as_str()).collect();
+    Ok(sqlx::query_as(&format!("SELECT {DEPLOYMENT_COLUMNS} FROM deployments WHERE status = ANY($1)"))
+        .bind(&names)
+        .fetch_all(db)
+        .await?)
+}
+
+/// For VM ids found on a host: which belong to us, with their status and whether they are the
+/// newest deployment of their project (kept for logs).
+pub async fn classify_vm_ids(db: &PgPool, ids: &[String]) -> Result<HashMap<String, (DeploymentStatus, bool)>> {
+    let rows: Vec<(String, String, bool)> = sqlx::query_as(
+        "SELECT d.id, d.status,
+                d.id = (SELECT l.id FROM deployments l WHERE l.project = d.project
+                        ORDER BY l.created_at DESC, l.id DESC LIMIT 1) AS is_latest
+         FROM deployments d WHERE d.id = ANY($1)",
+    )
+    .bind(ids)
+    .fetch_all(db)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|(id, status, latest)| {
+            let status = DeploymentStatus::parse(&status).unwrap_or(DeploymentStatus::Failed);
+            (id, (status, latest))
+        })
+        .collect())
+}
+
+pub async fn set_deployment_status(db: &PgPool, id: &str, status: DeploymentStatus) -> Result<()> {
+    sqlx::query("UPDATE deployments SET status = $2, updated_at = now() WHERE id = $1")
+        .bind(id)
+        .bind(status.as_str())
+        .execute(db)
+        .await?;
+    Ok(())
+}
+
+/// Only moves `from` -> `to`; returns whether it did (guards against racing a stop or a cancel).
+pub async fn transition_deployment(
+    db: &PgPool,
+    id: &str,
+    from: &[DeploymentStatus],
+    to: DeploymentStatus,
+    error: Option<&str>,
+) -> Result<bool> {
+    let from: Vec<&str> = from.iter().map(|s| s.as_str()).collect();
+    let done = sqlx::query(
+        "UPDATE deployments SET status = $3, error = COALESCE($4, error), updated_at = now()
+         WHERE id = $1 AND status = ANY($2)",
+    )
+    .bind(id)
+    .bind(&from)
+    .bind(to.as_str())
+    .bind(error)
+    .execute(db)
+    .await?;
+    Ok(done.rows_affected() == 1)
+}
+
+pub async fn set_deployment_services(db: &PgPool, id: &str, services: &[ServiceStatus]) -> Result<()> {
+    sqlx::query("UPDATE deployments SET services = $2, updated_at = now() WHERE id = $1")
+        .bind(id)
+        .bind(Json(services))
+        .execute(db)
+        .await?;
+    Ok(())
+}
+
+pub async fn set_deployment_host(db: &PgPool, id: &str, host: &str) -> Result<()> {
+    sqlx::query("UPDATE deployments SET host = $2, updated_at = now() WHERE id = $1")
+        .bind(id)
+        .bind(host)
+        .execute(db)
+        .await?;
+    Ok(())
+}
+
+pub async fn set_deployment_vm(
+    db: &PgPool,
+    id: &str,
+    vm: &VmInfo,
+    internal_url: &str,
+    public_url: Option<&str>,
+) -> Result<()> {
+    sqlx::query(
+        "UPDATE deployments SET vm = $2, internal_url = $3, public_url = $4, updated_at = now()
+         WHERE id = $1",
+    )
+    .bind(id)
+    .bind(Json(vm))
+    .bind(internal_url)
+    .bind(public_url)
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
+// ---------------------------------------------------------------- services
+
+pub async fn upsert_service_instance(db: &PgPool, project: &str, status: &ServiceStatus) -> Result<()> {
+    let kind = serde_json::to_value(status.kind)?;
+    sqlx::query(
+        "INSERT INTO service_instances (project, kind, status, detail) VALUES ($1, $2, $3, $4)
+         ON CONFLICT (project, kind) DO UPDATE
+         SET status = EXCLUDED.status, detail = EXCLUDED.detail, updated_at = now()",
+    )
+    .bind(project)
+    .bind(kind.as_str().unwrap_or_default())
+    .bind(if status.ready { "ready" } else { "pending" })
+    .bind(&status.detail)
+    .execute(db)
+    .await?;
+    Ok(())
+}

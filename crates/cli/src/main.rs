@@ -23,13 +23,22 @@ enum Cmd {
     Analyze { path: String },
     /// Register a project directory.
     Create { name: String, path: String },
-    /// Deploy (or redeploy) a project.
+    /// Deploy (or redeploy) a project and wait until it is running or has failed.
     Deploy {
         name: String,
         #[arg(long)]
         start: Option<String>,
         #[arg(long)]
         port: Option<u16>,
+        /// Return as soon as the deploy is queued.
+        #[arg(long)]
+        no_wait: bool,
+    },
+    /// Deployment history of a project, newest first; or one deployment with --id.
+    Deployments {
+        name: String,
+        #[arg(long)]
+        id: Option<String>,
     },
     /// Show a project and its deployment.
     Status { name: String },
@@ -58,10 +67,28 @@ async fn main() -> Result<()> {
             let body = json!({ "name": name, "path": path.to_string_lossy() });
             print(call(&cli, &http, reqwest::Method::POST, "/projects", Some(body)).await?);
         }
-        Cmd::Deploy { name, start, port } => {
+        Cmd::Deploy { name, start, port, no_wait } => {
             let body = json!({ "start_command": start, "port": port });
             let path = format!("/projects/{name}/deploy");
-            print(call(&cli, &http, reqwest::Method::POST, &path, Some(body)).await?);
+            let queued = call(&cli, &http, reqwest::Method::POST, &path, Some(body)).await?;
+            let id = queued["id"].as_str().unwrap_or_default().to_string();
+            if *no_wait {
+                print(queued);
+            } else {
+                let done = wait_for_deployment(&cli, &http, name, &id).await?;
+                let failed = done["status"] == "failed";
+                print(done);
+                if failed {
+                    bail!("deployment {id} failed; see `ca logs {name}`");
+                }
+            }
+        }
+        Cmd::Deployments { name, id } => {
+            let path = match id {
+                Some(id) => format!("/projects/{name}/deployments/{id}"),
+                None => format!("/projects/{name}/deployments"),
+            };
+            print(call(&cli, &http, reqwest::Method::GET, &path, None).await?)
         }
         Cmd::Status { name } => {
             print(call(&cli, &http, reqwest::Method::GET, &format!("/projects/{name}"), None).await?)
@@ -115,6 +142,25 @@ async fn call(
         bail!("{status}: {text}");
     }
     Ok(serde_json::from_str(&text).unwrap_or(Value::Null))
+}
+
+/// Polls until the deployment is no longer queued/provisioning/booting (max 10 minutes).
+async fn wait_for_deployment(cli: &Cli, http: &reqwest::Client, name: &str, id: &str) -> Result<Value> {
+    let path = format!("/projects/{name}/deployments/{id}");
+    let mut last_status = String::new();
+    for _ in 0..1200 {
+        let d = call(cli, http, reqwest::Method::GET, &path, None).await?;
+        let status = d["status"].as_str().unwrap_or_default().to_string();
+        if status != last_status {
+            eprintln!("{id}: {status}");
+            last_status = status.clone();
+        }
+        if !matches!(status.as_str(), "queued" | "provisioning" | "booting") {
+            return Ok(d);
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    }
+    bail!("deployment {id} still {last_status} after 10 minutes; check `ca deployments {name} --id {id}`")
 }
 
 fn print(v: Value) {

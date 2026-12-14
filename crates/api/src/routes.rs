@@ -1,20 +1,17 @@
-use std::collections::BTreeMap;
 use std::path::Path as FsPath;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use anyhow::Context;
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::routing::{get, post};
 use axum::{middleware, Json, Router};
-use proto::{
-    CreateProjectRequest, CreateVmRequest, DeployRequest, Deployment, LogsResponse, Project, VmInfo,
-};
-use serde_json::{json, Value};
-use services::Provisioned;
+use proto::{CreateProjectRequest, DeployRequest, Deployment, DeploymentStatus, LogsResponse, Project};
+use serde::Deserialize;
+use serde_json::json;
 
 use crate::error::{ApiResult, AppError};
-use crate::{auth, AppState};
+use crate::reconcile::Report;
+use crate::{auth, db, deploy, hostagent, jobs, reconcile, AppState};
 
 pub fn router(state: AppState) -> Router {
     Router::new()
@@ -22,17 +19,17 @@ pub fn router(state: AppState) -> Router {
         .route("/projects/{name}", get(get_project).delete(delete_project))
         .route("/projects/{name}/analyze", post(reanalyze))
         .route("/projects/{name}/deploy", post(deploy).delete(stop))
+        .route("/projects/{name}/deployments", get(list_deployments))
+        .route("/projects/{name}/deployments/{id}", get(get_deployment))
         .route("/projects/{name}/logs", get(logs))
+        .route("/admin/reconcile", post(reconcile_now))
         .route_layer(middleware::from_fn_with_state(state.clone(), auth::require_token))
         .route("/health", get(|| async { Json(json!({ "ok": true })) }))
         .with_state(state)
 }
 
-async fn list_projects(State(st): State<AppState>) -> Json<Vec<Project>> {
-    let projects = st.projects.lock().await;
-    let mut out: Vec<Project> = projects.values().cloned().collect();
-    out.sort_by(|a, b| a.name.cmp(&b.name));
-    Json(out)
+async fn list_projects(State(st): State<AppState>) -> ApiResult<Json<Vec<Project>>> {
+    Ok(Json(db::list_projects(&st.db).await?))
 }
 
 async fn create_project(
@@ -50,167 +47,122 @@ async fn create_project(
         return Err(bad_request("path must be an absolute path to an existing directory"));
     }
     let manifest = analyzer::analyze(path)?;
-
-    let mut projects = st.projects.lock().await;
-    if projects.contains_key(&req.name) {
+    if !db::insert_project(&st.db, &req.name, &req.path, &manifest).await? {
         return Err(AppError::new(StatusCode::CONFLICT, format!("project {} exists", req.name)));
     }
-    let project = Project {
-        name: req.name.clone(),
-        path: req.path,
-        manifest,
-        deployment: None,
-    };
-    projects.insert(req.name, project.clone());
+    let project = db::get_project(&st.db, &req.name).await?.ok_or_else(|| not_found(&req.name))?;
     Ok((StatusCode::CREATED, Json(project)))
 }
 
 async fn get_project(State(st): State<AppState>, Path(name): Path<String>) -> ApiResult<Json<Project>> {
-    let projects = st.projects.lock().await;
-    projects.get(&name).cloned().map(Json).ok_or_else(|| not_found(&name))
+    Ok(Json(project(&st, &name).await?))
 }
 
 async fn reanalyze(State(st): State<AppState>, Path(name): Path<String>) -> ApiResult<Json<Project>> {
-    let mut projects = st.projects.lock().await;
-    let project = projects.get_mut(&name).ok_or_else(|| not_found(&name))?;
+    let mut project = project(&st, &name).await?;
     project.manifest = analyzer::analyze(FsPath::new(&project.path))?;
-    Ok(Json(project.clone()))
+    db::update_manifest(&st.db, &name, &project.manifest).await?;
+    Ok(Json(project))
 }
 
 async fn delete_project(State(st): State<AppState>, Path(name): Path<String>) -> ApiResult<StatusCode> {
-    stop_vm(&st, &name).await?;
-    st.projects.lock().await.remove(&name);
+    project(&st, &name).await?;
+    if jobs::has_running(&st.db, &name).await? {
+        return Err(AppError::new(
+            StatusCode::CONFLICT,
+            format!("a deploy of {name} is in progress; try again when it finishes"),
+        ));
+    }
+    jobs::cancel_queued(&st.db, &name).await?;
+    deploy::stop_current(&st, &name).await?;
+    // Failed deployments keep their VM for logs; remove those too before the rows go away.
+    for d in db::list_deployments(&st.db, &name, 1000).await? {
+        if let Some(vm) = &d.vm {
+            let agent_url = deploy::agent_url_for(&st, d.host.as_deref()).await;
+            hostagent::delete_vm(&st.http, &agent_url, &vm.id).await?;
+        }
+    }
+    db::delete_project(&st.db, &name).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// Analyze -> provision services -> pick host -> replace the old VM with a new one.
+/// Queues a deploy and returns at once with the `queued` deployment. Poll
+/// `GET /projects/{name}/deployments/{id}` until its status is settled.
 async fn deploy(
     State(st): State<AppState>,
     Path(name): Path<String>,
     Json(req): Json<DeployRequest>,
-) -> ApiResult<Json<Deployment>> {
-    let path = {
-        let projects = st.projects.lock().await;
-        projects.get(&name).ok_or_else(|| not_found(&name))?.path.clone()
-    };
-
-    let manifest = analyzer::analyze(FsPath::new(&path))?;
-    let start_command = req
-        .start_command
-        .clone()
-        .or_else(|| manifest.start_command.clone())
-        .ok_or_else(|| bad_request("no start command detected; pass start_command"))?;
-    let port = req.port.unwrap_or(manifest.port);
-
-    let mut env = BTreeMap::new();
-    let mut statuses = Vec::new();
-    for service in &manifest.services {
-        let provisioned = services::provision(service.kind, &name, &st.cfg.services).await;
-        if let Provisioned::Ready { env: service_env, .. } = &provisioned {
-            env.extend(service_env.clone());
-        }
-        statuses.push(provisioned.status());
+) -> ApiResult<(StatusCode, Json<Deployment>)> {
+    let project = project(&st, &name).await?;
+    if req.start_command.is_none() && project.manifest.start_command.is_none() {
+        return Err(bad_request("no start command detected; pass start_command"));
     }
-
-    let host = st
-        .scheduler
-        .lock()
-        .await
-        .pick()
-        .cloned()
-        .ok_or_else(|| AppError::new(StatusCode::SERVICE_UNAVAILABLE, "no host has free capacity"))?;
-
-    // Simple replace. Next step: boot the new VM, health-check it, switch the edge route,
-    // then stop the old one (zero-downtime deploys).
-    stop_vm(&st, &name).await?;
-
-    let now = unix_now();
-    let vm_req = CreateVmRequest {
-        id: format!("{name}-{now}"),
-        vcpus: req.vcpus.unwrap_or(1),
-        mem_mib: req.mem_mib.unwrap_or(512),
-        app_dir: Some(path),
-        start_command: Some(start_command),
-        port: Some(port),
-        env,
-    };
-    let resp = st
-        .http
-        .post(format!("{}/vms", host.agent_url))
-        .json(&vm_req)
-        .send()
-        .await
-        .context("calling the host agent")?;
-    if !resp.status().is_success() {
-        let status = resp.status();
-        let body = resp.text().await.unwrap_or_default();
-        return Err(AppError::new(
-            StatusCode::BAD_GATEWAY,
-            format!("host agent returned {status}: {body}"),
-        ));
+    if req.vcpus == Some(0) || req.mem_mib.is_some_and(|m| m < 128) {
+        return Err(bad_request("need vcpus >= 1 and mem_mib >= 128"));
     }
-    let vm: VmInfo = resp.json().await?;
-    st.scheduler.lock().await.record_start(&host.name);
-
-    // TODO edge: register `{name}.{apps_domain}` -> `{guest_ip}:{port}` with Caddy's admin API.
-    let deployment = Deployment {
-        internal_url: format!("http://{}:{port}", vm.guest_ip),
-        public_url: st.cfg.apps_domain.as_ref().map(|d| format!("https://{name}.{d}")),
-        services: statuses,
-        created_at_unix: now,
-        vm,
-    };
-
-    let mut projects = st.projects.lock().await;
-    if let Some(project) = projects.get_mut(&name) {
-        project.manifest = manifest;
-        project.deployment = Some(deployment.clone());
-    }
-    Ok(Json(deployment))
+    // Also the VM id: name (<= 32) + '-' + 13-digit millis stays within the host agent's 48.
+    let id = format!("{name}-{}", unix_millis());
+    let deployment = jobs::enqueue_deploy(&st.db, &name, &id, &req).await?;
+    st.jobs_notify.notify_one();
+    Ok((StatusCode::ACCEPTED, Json(deployment)))
 }
 
 async fn stop(State(st): State<AppState>, Path(name): Path<String>) -> ApiResult<StatusCode> {
-    if !st.projects.lock().await.contains_key(&name) {
-        return Err(not_found(&name));
-    }
-    stop_vm(&st, &name).await?;
+    project(&st, &name).await?;
+    jobs::cancel_queued(&st.db, &name).await?;
+    deploy::stop_current(&st, &name).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
+#[derive(Deserialize)]
+struct ListQuery {
+    limit: Option<i64>,
+}
+
+async fn list_deployments(
+    State(st): State<AppState>,
+    Path(name): Path<String>,
+    Query(q): Query<ListQuery>,
+) -> ApiResult<Json<Vec<Deployment>>> {
+    project(&st, &name).await?;
+    let limit = q.limit.unwrap_or(20).clamp(1, 100);
+    Ok(Json(db::list_deployments(&st.db, &name, limit).await?))
+}
+
+async fn get_deployment(
+    State(st): State<AppState>,
+    Path((name, id)): Path<(String, String)>,
+) -> ApiResult<Json<Deployment>> {
+    match db::get_deployment(&st.db, &id).await? {
+        Some(d) if d.project == name => Ok(Json(d.into_deployment())),
+        _ => Err(AppError::new(StatusCode::NOT_FOUND, format!("deployment {id} of {name} not found"))),
+    }
+}
+
+/// Console of the newest deployment that has a VM: the running one, or the last failed one.
 async fn logs(State(st): State<AppState>, Path(name): Path<String>) -> ApiResult<Json<LogsResponse>> {
-    let vm_id = current_vm(&st, &name)
+    project(&st, &name).await?;
+    let d = db::latest_deployment_with_vm(&st.db, &name)
         .await?
-        .ok_or_else(|| AppError::new(StatusCode::NOT_FOUND, format!("{name} is not deployed")))?;
-    let url = format!("{}/vms/{vm_id}/logs", st.cfg.hostagent_url);
-    let resp: LogsResponse = st.http.get(url).send().await?.error_for_status()?.json().await?;
-    Ok(Json(resp))
-}
-
-async fn stop_vm(st: &AppState, name: &str) -> ApiResult<()> {
-    let Some(vm_id) = current_vm(st, name).await? else {
-        return Ok(());
-    };
-    let url = format!("{}/vms/{vm_id}", st.cfg.hostagent_url);
-    let resp = st.http.delete(url).send().await?;
-    if !resp.status().is_success() && resp.status() != StatusCode::NOT_FOUND {
-        let body: Value = resp.json().await.unwrap_or_default();
-        return Err(AppError::new(StatusCode::BAD_GATEWAY, format!("stopping {vm_id}: {body}")));
+        .ok_or_else(|| AppError::new(StatusCode::NOT_FOUND, format!("{name} has never booted a VM")))?;
+    if matches!(d.status(), DeploymentStatus::Stopped | DeploymentStatus::Cancelled) {
+        return Err(AppError::new(StatusCode::NOT_FOUND, format!("{name} is stopped; its VM is gone")));
     }
-    st.scheduler.lock().await.record_stop("local");
-    if let Some(project) = st.projects.lock().await.get_mut(name) {
-        project.deployment = None;
-    }
-    Ok(())
+    let agent_url = deploy::agent_url_for(&st, d.host.as_deref()).await;
+    let vm_id = d.vm.as_ref().map(|v| v.0.id.clone()).unwrap_or(d.id);
+    Ok(Json(hostagent::logs(&st.http, &agent_url, &vm_id).await?))
 }
 
-async fn current_vm(st: &AppState, name: &str) -> ApiResult<Option<String>> {
-    let projects = st.projects.lock().await;
-    let project = projects.get(name).ok_or_else(|| not_found(name))?;
-    Ok(project.deployment.as_ref().map(|d| d.vm.id.clone()))
+async fn reconcile_now(State(st): State<AppState>) -> ApiResult<Json<Report>> {
+    Ok(Json(reconcile::run_once(&st).await?))
 }
 
-fn unix_now() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+async fn project(st: &AppState, name: &str) -> ApiResult<Project> {
+    db::get_project(&st.db, name).await?.ok_or_else(|| not_found(name))
+}
+
+fn unix_millis() -> u128 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0)
 }
 
 fn not_found(name: &str) -> AppError {

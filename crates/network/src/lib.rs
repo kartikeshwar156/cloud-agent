@@ -148,4 +148,28 @@ mod tests {
         assert_eq!(cfg.guest_mac, "06:00:AC:10:0C:02");
         assert_eq!(cfg.host_ip.to_string(), "172.16.12.1");
     }
+
+    #[test]
+    fn every_index_gets_its_own_subnet_tap_and_mac() {
+        let all: Vec<TapConfig> = (1..=254).map(TapConfig::for_index).collect();
+        let unique = |f: fn(&TapConfig) -> String| {
+            let mut v: Vec<String> = all.iter().map(f).collect();
+            v.sort();
+            v.dedup();
+            v.len()
+        };
+        assert_eq!(unique(|c| c.tap_name.clone()), 254);
+        assert_eq!(unique(|c| c.guest_ip.to_string()), 254);
+        assert_eq!(unique(|c| c.guest_mac.clone()), 254);
+        for c in &all {
+            // Host and guest sit in the same /30 (x.x.i.0/30 holds .1 and .2).
+            let (h, g) = (c.host_ip.octets(), c.guest_ip.octets());
+            assert_eq!(h[..3], g[..3]);
+            assert_eq!((h[3], g[3]), (1, 2));
+            assert!(c.tap_name.len() <= 15, "Linux interface names are at most 15 bytes");
+        }
+        let last = TapConfig::for_index(254);
+        assert_eq!(last.guest_mac, "06:00:AC:10:FE:02");
+        assert_eq!(last.guest_ip.to_string(), "172.16.254.2");
+    }
 }

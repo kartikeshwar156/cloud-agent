@@ -1,0 +1,5 @@
+{
+  "name": "saas",
+  "scripts": { "dev": "next dev", "build": "next build" },
+  "dependencies": { "next": "15.0.0", "react": "19.0.0", "@prisma/client": "5.20.0", "next-auth": "4.24.0", "ioredis": "5.4.0" }
+}

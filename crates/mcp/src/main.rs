@@ -114,7 +114,7 @@ fn tools() -> Value {
         },
         {
             "name": "deploy",
-            "description": "Provision the services the project needs and boot it in a fresh microVM. Replaces the previous deployment.",
+            "description": "Provision the services the project needs and boot it in a fresh microVM, replacing the previous deployment. Waits (up to 5 minutes) and returns the deployment with status `running` or `failed` (with `error`). On failure, call get_logs.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -128,6 +128,18 @@ fn tools() -> Value {
         { "name": "get_status", "description": "Project manifest and current deployment.", "inputSchema": name_only.clone() },
         { "name": "get_logs", "description": "Last 200 lines of the VM console (boot + app output).", "inputSchema": name_only.clone() },
         { "name": "stop", "description": "Stop the project's running deployment.", "inputSchema": name_only.clone() },
+        {
+            "name": "list_deployments",
+            "description": "Deployment history of a project, newest first (status, error, VM, URLs). Pass `id` for one deployment.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string" },
+                    "id": { "type": "string", "description": "a deployment id, e.g. from deploy" }
+                },
+                "required": ["name"]
+            }
+        },
         {
             "name": "list_projects",
             "description": "List all projects.",
@@ -160,8 +172,19 @@ async fn call_tool(ctx: &Ctx, name: &str, args: &Value) -> Result<String> {
             if let Some(port) = args["port"].as_u64() {
                 body["port"] = json!(port);
             }
-            let path = format!("/projects/{}/deploy", arg("name")?);
-            api(ctx, reqwest::Method::POST, &path, Some(body)).await
+            let name = arg("name")?;
+            let queued = api(ctx, reqwest::Method::POST, &format!("/projects/{name}/deploy"), Some(body)).await?;
+            let id = serde_json::from_str::<Value>(&queued)?["id"].as_str().unwrap_or_default().to_string();
+            let path = format!("/projects/{name}/deployments/{id}");
+            for _ in 0..300 {
+                let text = api(ctx, reqwest::Method::GET, &path, None).await?;
+                let status = serde_json::from_str::<Value>(&text)?["status"].as_str().unwrap_or_default().to_string();
+                if !matches!(status.as_str(), "queued" | "provisioning" | "booting") {
+                    return Ok(text);
+                }
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            }
+            Ok(format!("deployment {id} is still in progress after 5 minutes; check it with list_deployments"))
         }
         "get_status" => api(ctx, reqwest::Method::GET, &format!("/projects/{}", arg("name")?), None).await,
         "get_logs" => api(ctx, reqwest::Method::GET, &format!("/projects/{}/logs", arg("name")?), None).await,
@@ -171,6 +194,14 @@ async fn call_tool(ctx: &Ctx, name: &str, args: &Value) -> Result<String> {
             Ok("stopped".into())
         }
         "list_projects" => api(ctx, reqwest::Method::GET, "/projects", None).await,
+        "list_deployments" => {
+            let name = arg("name")?;
+            let path = match args["id"].as_str() {
+                Some(id) => format!("/projects/{name}/deployments/{id}"),
+                None => format!("/projects/{name}/deployments"),
+            };
+            api(ctx, reqwest::Method::GET, &path, None).await
+        }
         other => anyhow::bail!("unknown tool `{other}`"),
     }
 }

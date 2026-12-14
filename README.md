@@ -31,11 +31,12 @@ Firecracker microVM. Written in Rust. See `Startup_Plan_Agent_Cloud.md` for the 
 | Repo analyzer: runtime, start cmd, port, SQL/NoSQL/cache/storage/email/auth needs | `crates/analyzer` | working for Node and Python |
 | Bake app + env + systemd units into a per-VM rootfs | `crates/builder` | working (no dependency install yet) |
 | Host agent HTTP API | `crates/hostagent` | working |
-| Control plane: projects, deploy, logs, stop | `crates/api` | working, in-memory state |
+| Control plane: projects, deploy history, logs, stop | `crates/api` | working, state in Postgres |
+| Background deploy jobs (`SKIP LOCKED` queue), crash recovery, reconcile with host agents | `crates/api` | working |
 | Postgres per project (role + database + `DATABASE_URL`) | `crates/services` | working against a shared Postgres |
 | Valkey, FerretDB (Mongo), MySQL, S3 storage, email, app auth | `crates/services` | stubs with a written plan in each file |
 | Platform OAuth 2.1 (needed for remote MCP connectors) | `crates/api/src/auth.rs` | shared bearer token for now |
-| MCP server (stdio) | `crates/mcp` | working, 7 tools |
+| MCP server (stdio) | `crates/mcp` | working, 8 tools |
 | CLI `ca` | `crates/cli` | working |
 | Guest agent `/health` | `guest` | working (TCP; vsock is the next step) |
 | Scheduler | `crates/scheduler` | single host |
@@ -107,7 +108,14 @@ The commands then exercise the service on localhost:7070:
 
 ### 3. Run the control plane (terminal 2)
 
+The control plane keeps its own state (projects, deployment history, jobs) in Postgres. Create a
+database for it once; tables are created automatically on start:
+
 ```bash
+sudo apt install postgresql
+sudo -u postgres psql -c "CREATE ROLE cloud_agent LOGIN PASSWORD 'devpassword';"
+sudo -u postgres psql -c "CREATE DATABASE cloud_agent OWNER cloud_agent;"
+export CA_DATABASE_URL=postgres://cloud_agent:devpassword@127.0.0.1:5432/cloud_agent
 ./scripts/dev-api.sh
 ```
 
@@ -117,7 +125,8 @@ The commands then exercise the service on localhost:7070:
 alias ca="$PWD/target/debug/ca"
 ca analyze examples/hello-python     # Python, "python3 app.py", port 8000, needs postgres
 ca create hello examples/hello-python
-ca deploy hello                      # prints guest IP and internal_url
+ca deploy hello                      # queues, waits, prints the deployment (status running + internal_url)
+ca deployments hello                 # deployment history
 curl http://172.16.1.2:8000          # use the internal_url from the deploy output
 ca logs hello
 ca stop hello
@@ -126,10 +135,10 @@ ca stop hello
 The example needs `python3` inside the base rootfs. If it is missing, install it once into
 `ubuntu-24.04.ext4`.
 
-Postgres shows as `pending` until you give the control plane a shared Postgres:
+The app's own Postgres shows as `pending` until you give the control plane an admin URL for the
+shared Postgres:
 
 ```bash
-sudo apt install postgresql
 sudo -u postgres psql -c "ALTER USER postgres PASSWORD 'devpassword';"
 # postgresql.conf: listen_addresses = '*'
 # pg_hba.conf:     host all all 172.16.0.0/16 scram-sha-256
@@ -154,6 +163,14 @@ registers its `/graphify` skill for Claude Code in this repo, builds an offline 
 `graphify-out/`, and adds git hooks that rebuild the graph on each commit. After that, ask the
 graph instead of grepping, for example `graphify query "how does a deploy reach Firecracker?"`.
 
+## Tests
+
+```bash
+cargo test                                   # unit + analyzer fixture tests
+# control-plane tests need a Postgres role that may CREATE DATABASE:
+CA_TEST_DATABASE_URL=postgres://postgres:PASSWORD@127.0.0.1:5432/postgres cargo test -p api
+```
+
 ## Environment variables
 
 | Variable | Used by | Default |
@@ -164,6 +181,10 @@ graph instead of grepping, for example `graphify query "how does a deploy reach 
 | `CA_HOSTAGENT_LISTEN` | host agent | `127.0.0.1:7070` |
 | `CA_GUEST_NAMESERVER` | host agent | `1.1.1.1` |
 | `CA_API_LISTEN` | api | `127.0.0.1:8080` |
+| `CA_DATABASE_URL` | api | required (control-plane state) |
+| `CA_DEPLOY_WORKERS` | api | `4` |
+| `CA_RECONCILE_SECS` | api | `30` |
+| `CA_TEST_DATABASE_URL` | `cargo test -p api` | unset (control-plane tests print SKIPPED) |
 | `CA_HOSTAGENT_URL` | api, cli | `http://127.0.0.1:7070` |
 | `CA_API_TOKEN` | api, cli, mcp | unset (no auth) |
 | `CA_POSTGRES_ADMIN_URL`, `CA_POSTGRES_PORT` | api | unset, `5432` |
@@ -176,7 +197,7 @@ graph instead of grepping, for example `graphify query "how does a deploy reach 
 2. Jailer + cgroups for every VM (`crates/firecracker`). This is the security boundary.
 3. Builder installs dependencies (`npm ci`, `pip install`) inside a build VM, plus runtime images (`images/`).
 4. Edge proxy: register routes with Caddy's admin API on deploy, so apps get `https://name.domain`.
-5. Persist control-plane state in Postgres (`crates/api/migrations/0001_init.sql`).
+5. ~~Persist control-plane state in Postgres~~ (done in Phase 1, see `phase_Tests/`).
 6. Valkey and FerretDB provisioners, then storage and email (`crates/services/src/*.rs`).
 7. OAuth 2.1 + remote MCP transport, so Claude.ai and ChatGPT connectors work.
 8. Snapshots for fast starts and scale-to-zero, then multi-host scheduling.

@@ -1,0 +1,7 @@
+services:
+  web:
+    build: .
+  db:
+    image: "mysql:8"
+  cache:
+    image: valkey/valkey:8

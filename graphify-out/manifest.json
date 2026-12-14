@@ -7,11 +7,10 @@
     "ast_empty": true
   },
   "Cargo.toml": {
-    "mtime": 1795939722.5457447,
-    "seen": 1795944457.9765224,
-    "ast_hash": "e7995caac660d71fee5e0ceaf51a0aa9",
-    "semantic_hash": "e7995caac660d71fee5e0ceaf51a0aa9",
-    "ast_empty": true
+    "mtime": 1797271700.410856,
+    "seen": 1797272304.937845,
+    "ast_hash": "981228b94a623d6ed10ea67bf1ae57b6",
+    "semantic_hash": ""
   },
   "Notes/rough.yml": {
     "mtime": 1795531845.6755347,
@@ -32,22 +31,22 @@
     "semantic_hash": "e15bac20bee86cd7297694fe5f343277"
   },
   "crates/api/Cargo.toml": {
-    "mtime": 1795940011.64906,
-    "seen": 1795944457.9766366,
-    "ast_hash": "02b18b8c9ae2d81ac8c8741cd8c81ebd",
-    "semantic_hash": "02b18b8c9ae2d81ac8c8741cd8c81ebd"
+    "mtime": 1797271700.411082,
+    "seen": 1797272304.9379537,
+    "ast_hash": "4ea3840db4038db91b8baf1d0d5de3ea",
+    "semantic_hash": ""
   },
   "crates/api/src/auth.rs": {
-    "mtime": 1795940011.817321,
-    "seen": 1795944457.9766662,
-    "ast_hash": "d2c2af022236ec8d7920d06a928ebb1c",
-    "semantic_hash": "d2c2af022236ec8d7920d06a928ebb1c"
+    "mtime": 1797272144.7922041,
+    "seen": 1797272304.9379551,
+    "ast_hash": "e5a04302e88c2240fed4ffb410b75199",
+    "semantic_hash": ""
   },
   "crates/api/src/config.rs": {
-    "mtime": 1795940011.7260659,
-    "seen": 1795944457.9766977,
-    "ast_hash": "766c0fab99e3f49aa627483fa42fedfa",
-    "semantic_hash": "766c0fab99e3f49aa627483fa42fedfa"
+    "mtime": 1797271764.4403715,
+    "seen": 1797272304.9379563,
+    "ast_hash": "100ba561438fc99dcee59b76530553ac",
+    "semantic_hash": ""
   },
   "crates/api/src/error.rs": {
     "mtime": 1795940011.7878542,
@@ -56,16 +55,16 @@
     "semantic_hash": "1af8c1b7d129ab9384fdba0476d5fd0d"
   },
   "crates/api/src/main.rs": {
-    "mtime": 1795940011.6960602,
-    "seen": 1795944457.9767585,
-    "ast_hash": "2bd98e51117df7df227179b6d9fcb618",
-    "semantic_hash": "2bd98e51117df7df227179b6d9fcb618"
+    "mtime": 1797271939.4723063,
+    "seen": 1797272304.9379969,
+    "ast_hash": "59abc6e4ef18e8261f2f99603042ce4c",
+    "semantic_hash": ""
   },
   "crates/api/src/routes.rs": {
-    "mtime": 1795940011.844779,
-    "seen": 1795944457.9767892,
-    "ast_hash": "0f4c344619ddad90d6b33cc15b3cdc4e",
-    "semantic_hash": "0f4c344619ddad90d6b33cc15b3cdc4e"
+    "mtime": 1797271939.5140278,
+    "seen": 1797272304.937999,
+    "ast_hash": "1f89f316190aca266ae024b3db7d8e20",
+    "semantic_hash": ""
   },
   "crates/builder/Cargo.toml": {
     "mtime": 1795939835.2411697,
@@ -86,10 +85,10 @@
     "semantic_hash": "ae4d02e7681b75ee3be7d2089054af51"
   },
   "crates/cli/src/main.rs": {
-    "mtime": 1795940068.074217,
-    "seen": 1795944457.976906,
-    "ast_hash": "9cd628c79a9ece71e60a81f744929810",
-    "semantic_hash": "9cd628c79a9ece71e60a81f744929810"
+    "mtime": 1797271976.0903141,
+    "seen": 1797272304.9380918,
+    "ast_hash": "06066bc17c4630f516d4c55ce2426c41",
+    "semantic_hash": ""
   },
   "crates/firecracker/Cargo.toml": {
     "mtime": 1795939722.6655722,
@@ -164,10 +163,10 @@
     "semantic_hash": "a0ae42679585a122d69c1c4260b04556"
   },
   "crates/mcp/src/main.rs": {
-    "mtime": 1795940077.638532,
-    "seen": 1795944457.9772956,
-    "ast_hash": "af3c951feaf8ebb3ba282ed95d64c44b",
-    "semantic_hash": "af3c951feaf8ebb3ba282ed95d64c44b"
+    "mtime": 1797271987.0590227,
+    "seen": 1797272304.93846,
+    "ast_hash": "25f56f6edb7b4823cfed4a8e327cd3f3",
+    "semantic_hash": ""
   },
   "crates/network/Cargo.toml": {
     "mtime": 1795939722.789699,
@@ -176,10 +175,10 @@
     "semantic_hash": "ba515c66784de1aa9d969ea7302c242e"
   },
   "crates/network/src/lib.rs": {
-    "mtime": 1795940172.7738793,
-    "seen": 1795944457.9773679,
-    "ast_hash": "cf501acee2bc9300c06d2a9943672cbf",
-    "semantic_hash": "cf501acee2bc9300c06d2a9943672cbf"
+    "mtime": 1797272111.6492214,
+    "seen": 1797272304.9384897,
+    "ast_hash": "6b9af93398fa0be0410c204306e9db50",
+    "semantic_hash": ""
   },
   "crates/proto/Cargo.toml": {
     "mtime": 1795939722.613572,
@@ -188,10 +187,10 @@
     "semantic_hash": "3f2c61949a948a7c1c023d4fd5b51705"
   },
   "crates/proto/src/lib.rs": {
-    "mtime": 1795939722.6415722,
-    "seen": 1795944457.9774275,
-    "ast_hash": "68ed0d5ee074e37a74ff97c058c7ea94",
-    "semantic_hash": "68ed0d5ee074e37a74ff97c058c7ea94"
+    "mtime": 1797271695.7198732,
+    "seen": 1797272304.9385188,
+    "ast_hash": "933300ce64c7495a37a5320ce3f84272",
+    "semantic_hash": ""
   },
   "crates/scheduler/Cargo.toml": {
     "mtime": 1795939933.1776628,
@@ -200,10 +199,10 @@
     "semantic_hash": "12369bb8e84188cdf9c267436807caca"
   },
   "crates/scheduler/src/lib.rs": {
-    "mtime": 1795939933.2356563,
-    "seen": 1795944457.977485,
-    "ast_hash": "b9fb7dda29b15f1f568ee951bb07d6a2",
-    "semantic_hash": "b9fb7dda29b15f1f568ee951bb07d6a2"
+    "mtime": 1797271755.4461215,
+    "seen": 1797272304.9385562,
+    "ast_hash": "49d463af816f54a0f733a9d2cd041e83",
+    "semantic_hash": ""
   },
   "crates/services/Cargo.toml": {
     "mtime": 1795939876.3135026,
@@ -284,10 +283,10 @@
     "semantic_hash": "2833008b0a4e59900d858bed34c94b1d"
   },
   "scripts/dev-api.sh": {
-    "mtime": 1795940122.5622022,
-    "seen": 1795944457.9778905,
-    "ast_hash": "3f29162bf1c1dc1399cf25bd97f412a5",
-    "semantic_hash": "3f29162bf1c1dc1399cf25bd97f412a5"
+    "mtime": 1797272144.8312042,
+    "seen": 1797272304.9389422,
+    "ast_hash": "080d2ddf3ac98cf0eeaef666ffa7a489",
+    "semantic_hash": ""
   },
   "scripts/dev-hostagent.sh": {
     "mtime": 1795940122.5290658,
@@ -300,5 +299,239 @@
     "seen": 1795944457.9779387,
     "ast_hash": "975cbc990bb4614fbc2e9f94c2e60ee3",
     "semantic_hash": "975cbc990bb4614fbc2e9f94c2e60ee3"
+  },
+  "crates/analyzer/tests/fixtures.rs": {
+    "mtime": 1797272111.5738978,
+    "seen": 1797272304.9379456,
+    "ast_hash": "a83f8fbd871806a232850cf864ccc866",
+    "semantic_hash": ""
+  },
+  "crates/analyzer/tests/fixtures/django-app/manage.py": {
+    "mtime": 1797272089.9632325,
+    "seen": 1797272304.9379473,
+    "ast_hash": "28b35612b145c34c676817ce69fbfeb6",
+    "semantic_hash": ""
+  },
+  "crates/analyzer/tests/fixtures/flask-mysql-compose/app.py": {
+    "mtime": 1797272089.9522326,
+    "seen": 1797272304.9379485,
+    "ast_hash": "9bc4d17404663126998fc109254a3211",
+    "semantic_hash": ""
+  },
+  "crates/analyzer/tests/fixtures/flask-mysql-compose/docker-compose.yml": {
+    "mtime": 1797272089.9562325,
+    "seen": 1797272304.9379492,
+    "ast_hash": "1913080b599db5109c9dbd0b10054cc2",
+    "semantic_hash": ""
+  },
+  "crates/analyzer/tests/fixtures/nextjs-prisma-auth/package.json": {
+    "mtime": 1797272089.9332325,
+    "seen": 1797272304.93795,
+    "ast_hash": "9a87e37c5e53f9778963d205aa9aadf0",
+    "semantic_hash": ""
+  },
+  "crates/analyzer/tests/fixtures/node-express-mongo/package.json": {
+    "mtime": 1797272089.9252326,
+    "seen": 1797272304.937951,
+    "ast_hash": "bc6fcf3a59ba1127150d82d2b32ce712",
+    "semantic_hash": ""
+  },
+  "crates/analyzer/tests/fixtures/python-fastapi-postgres-redis/main.py": {
+    "mtime": 1797272089.9442327,
+    "seen": 1797272304.9379523,
+    "ast_hash": "bac4cfdf89d222317d50da373182aa51",
+    "semantic_hash": ""
+  },
+  "crates/api/src/db.rs": {
+    "mtime": 1797271884.9342494,
+    "seen": 1797272304.937957,
+    "ast_hash": "e69af7003fefee7b2b858762a4d7018f",
+    "semantic_hash": ""
+  },
+  "crates/api/src/deploy.rs": {
+    "mtime": 1797272078.170298,
+    "seen": 1797272304.9379585,
+    "ast_hash": "8a46789f6acf050fa8d070e8969b5fc4",
+    "semantic_hash": ""
+  },
+  "crates/api/src/hostagent.rs": {
+    "mtime": 1797271808.9423814,
+    "seen": 1797272304.9379935,
+    "ast_hash": "e376e685504601eb135c2c25676f2f18",
+    "semantic_hash": ""
+  },
+  "crates/api/src/jobs.rs": {
+    "mtime": 1797271865.2043338,
+    "seen": 1797272304.9379947,
+    "ast_hash": "9066589afe4d6927d89eb3daec954e0f",
+    "semantic_hash": ""
+  },
+  "crates/api/src/lib.rs": {
+    "mtime": 1797271939.4313061,
+    "seen": 1797272304.9379954,
+    "ast_hash": "3904760b0e595d694d68fbb7417af42c",
+    "semantic_hash": ""
+  },
+  "crates/api/src/reconcile.rs": {
+    "mtime": 1797271903.2494378,
+    "seen": 1797272304.9379978,
+    "ast_hash": "b83e3db393ee60cac4a1748f1a5b9c97",
+    "semantic_hash": ""
+  },
+  "crates/api/tests/control_plane.rs": {
+    "mtime": 1797272059.2392552,
+    "seen": 1797272304.938,
+    "ast_hash": "7a4d0effe9745771d2163e82dab63ea3",
+    "semantic_hash": ""
+  },
+  ".claude/CLAUDE.md": {
+    "mtime": 1795944456.3978107,
+    "seen": 1797272304.938993,
+    "ast_hash": "9b31786b637be3c13978bec4c2330752",
+    "semantic_hash": ""
+  },
+  "CLAUDE.md": {
+    "mtime": 1795944456.395317,
+    "seen": 1797272304.938994,
+    "ast_hash": "dfe5fa7939121e96d61b54077cc9ab84",
+    "semantic_hash": ""
+  },
+  "Notes/Firecracker_Setup.txt": {
+    "mtime": 1795446772.5898445,
+    "seen": 1797272304.938995,
+    "ast_hash": "a2927059823b6ada632efe22651ec825",
+    "semantic_hash": ""
+  },
+  "Notes/Firecracker_Start_Script/Terminal1.txt": {
+    "mtime": 1795526822.3576362,
+    "seen": 1797272304.938996,
+    "ast_hash": "c39f5a5557fdd7ecfd8be340c6ad80c2",
+    "semantic_hash": ""
+  },
+  "Notes/Firecracker_Start_Script/Terminal2.txt": {
+    "mtime": 1795528275.981882,
+    "seen": 1797272304.9389968,
+    "ast_hash": "d97accbfd66ebacf3da564f1c7ba76ee",
+    "semantic_hash": ""
+  },
+  "Notes/Learning Plan_1.md": {
+    "mtime": 1797257528.2786114,
+    "seen": 1797272304.9389977,
+    "ast_hash": "70aa27edcc51c5e65e999357c53dd44c",
+    "semantic_hash": ""
+  },
+  "Notes/Linux Commands/Firecracker_API_Connect_Commands.txt": {
+    "mtime": 1795803537.5969105,
+    "seen": 1797272304.9389985,
+    "ast_hash": "2e8299721df6bf916b11e33c24ed917b",
+    "semantic_hash": ""
+  },
+  "Notes/Linux Learning Topics/Kernel Virtual Machine  ( KVM ).txt": {
+    "mtime": 1795297896.5547247,
+    "seen": 1797272304.9389997,
+    "ast_hash": "0fe56cb7d90438af0ecb0748303c465e",
+    "semantic_hash": ""
+  },
+  "Notes/Phase_Based_Plan.md": {
+    "mtime": 1797271505.7604678,
+    "seen": 1797272304.9390004,
+    "ast_hash": "3c786b322601bd7fb8b83c2ea3d6d01a",
+    "semantic_hash": ""
+  },
+  "Notes/ROUGH.TXT": {
+    "mtime": 1795934701.5713234,
+    "seen": 1797272304.939001,
+    "ast_hash": "025526686292418a0ddf32999f44a76c",
+    "semantic_hash": ""
+  },
+  "Notes/Scripts/FireCracker_API_Start.txt": {
+    "mtime": 1795453938.0458167,
+    "seen": 1797272304.939002,
+    "ast_hash": "d313c02c11f3cd4053e2e7690756936d",
+    "semantic_hash": ""
+  },
+  "Notes/Scripts/fircracker internal app run test.txt": {
+    "mtime": 1795459110.9106858,
+    "seen": 1797272304.9390032,
+    "ast_hash": "54edcb84f319dcf2bf5c21ff06bb2913",
+    "semantic_hash": ""
+  },
+  "Notes/Scripts/rootFsAndKernel.txt": {
+    "mtime": 1795446533.1145582,
+    "seen": 1797272304.939004,
+    "ast_hash": "fa18ab7426acd591680aba35b7d4de99",
+    "semantic_hash": ""
+  },
+  "Notes/To_Study/FireCracker_2nd_Script_Study_Plan.txt": {
+    "mtime": 1795528333.1349812,
+    "seen": 1797272304.9390047,
+    "ast_hash": "d41d8cd98f00b204e9800998ecf8427e",
+    "semantic_hash": ""
+  },
+  "Notes/plan.txt": {
+    "mtime": 1795937418.6004715,
+    "seen": 1797272304.9390056,
+    "ast_hash": "3ba6036d7e38ce666bafe396a9dcfaa1",
+    "semantic_hash": ""
+  },
+  "README.md": {
+    "mtime": 1797272235.4925292,
+    "seen": 1797272304.9390066,
+    "ast_hash": "1c68ebddc03ba7a80f8a5ee6f2192a5b",
+    "semantic_hash": ""
+  },
+  "Startup_Plan_Agent_Cloud.md": {
+    "mtime": 1795937031.0436156,
+    "seen": 1797272304.9390073,
+    "ast_hash": "066cd9d2b8d3c500b6a8a1390ee9dd93",
+    "semantic_hash": ""
+  },
+  "crates/analyzer/tests/fixtures/django-app/requirements.txt": {
+    "mtime": 1797272089.9602327,
+    "seen": 1797272304.939008,
+    "ast_hash": "485dae02ff379fbc2b75fb996356fdae",
+    "semantic_hash": ""
+  },
+  "crates/analyzer/tests/fixtures/flask-mysql-compose/requirements.txt": {
+    "mtime": 1797272089.9482327,
+    "seen": 1797272304.939009,
+    "ast_hash": "08cf6acdf86b4322f8bbaaf7bef016d3",
+    "semantic_hash": ""
+  },
+  "crates/analyzer/tests/fixtures/python-fastapi-postgres-redis/requirements.txt": {
+    "mtime": 1797272089.9402325,
+    "seen": 1797272304.9390101,
+    "ast_hash": "a16fc86010bab02c86f9eca200516668",
+    "semantic_hash": ""
+  },
+  "crates/analyzer/tests/fixtures/static-site/index.html": {
+    "mtime": 1797272089.9672327,
+    "seen": 1797272304.939011,
+    "ast_hash": "d01bd891516184467d6a050b56b9b4de",
+    "semantic_hash": ""
+  },
+  "dashboard/README.md": {
+    "mtime": 1795940122.7396252,
+    "seen": 1797272304.9390118,
+    "ast_hash": "60b4611ea65efc76c2e8a31b423d5493",
+    "semantic_hash": ""
+  },
+  "images/README.md": {
+    "mtime": 1795940122.7046483,
+    "seen": 1797272304.9390142,
+    "ast_hash": "5061d580f9f743a3a01f723bd47b80b6",
+    "semantic_hash": ""
+  },
+  "phase_Tests/Phase_1_Foundations.md": {
+    "mtime": 1797272290.5492303,
+    "seen": 1797272304.939015,
+    "ast_hash": "b4be22bf3e700c677885ccd63892654e",
+    "semantic_hash": ""
+  },
+  "project_Structure.txt": {
+    "mtime": 1795937111.4878154,
+    "seen": 1797272304.9390159,
+    "ast_hash": "eff4f0cfeb5142ee4f3dd5d87858fbe6",
+    "semantic_hash": ""
   }
 }

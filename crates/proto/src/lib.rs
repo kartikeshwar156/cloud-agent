@@ -95,13 +95,69 @@ pub struct ServiceStatus {
     pub detail: String,
 }
 
+/// Lifecycle of one deploy attempt.
+/// `queued -> provisioning -> booting -> running`, or `failed` at any step.
+/// A running deployment becomes `stopped` when it is stopped or replaced by a newer one;
+/// a queued one becomes `cancelled` when a newer deploy or a stop comes first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeploymentStatus {
+    Queued,
+    Provisioning,
+    Booting,
+    Running,
+    Failed,
+    Stopped,
+    Cancelled,
+}
+
+impl DeploymentStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Queued => "queued",
+            Self::Provisioning => "provisioning",
+            Self::Booting => "booting",
+            Self::Running => "running",
+            Self::Failed => "failed",
+            Self::Stopped => "stopped",
+            Self::Cancelled => "cancelled",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        Some(match s {
+            "queued" => Self::Queued,
+            "provisioning" => Self::Provisioning,
+            "booting" => Self::Booting,
+            "running" => Self::Running,
+            "failed" => Self::Failed,
+            "stopped" => Self::Stopped,
+            "cancelled" => Self::Cancelled,
+            _ => return None,
+        })
+    }
+
+    /// No further transitions happen on their own (a running app stays running).
+    pub fn is_settled(self) -> bool {
+        !matches!(self, Self::Queued | Self::Provisioning | Self::Booting)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Deployment {
-    pub vm: VmInfo,
-    pub internal_url: String,
+    /// Also the VM id on the host, e.g. `hello-1765720000123`.
+    pub id: String,
+    pub project: String,
+    pub status: DeploymentStatus,
+    /// Why it failed, when `status` is `failed`.
+    pub error: Option<String>,
+    pub host: Option<String>,
+    pub vm: Option<VmInfo>,
+    pub internal_url: Option<String>,
     pub public_url: Option<String>,
     pub services: Vec<ServiceStatus>,
     pub created_at_unix: u64,
+    pub updated_at_unix: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -109,5 +165,6 @@ pub struct Project {
     pub name: String,
     pub path: String,
     pub manifest: Manifest,
+    /// The deployment currently serving the app, if any.
     pub deployment: Option<Deployment>,
 }

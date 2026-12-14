@@ -36,6 +36,21 @@ impl Scheduler {
             })
     }
 
+    pub fn hosts(&self) -> &[Host] {
+        &self.hosts
+    }
+
+    pub fn get(&self, host_name: &str) -> Option<&Host> {
+        self.hosts.iter().find(|h| h.name == host_name)
+    }
+
+    /// Replace the running-VM count with what the host agent actually reports.
+    pub fn set_running(&mut self, host_name: &str, running_vms: u32) {
+        if let Some(h) = self.hosts.iter_mut().find(|h| h.name == host_name) {
+            h.running_vms = running_vms;
+        }
+    }
+
     pub fn record_start(&mut self, host_name: &str) {
         if let Some(h) = self.hosts.iter_mut().find(|h| h.name == host_name) {
             h.running_vms += 1;
@@ -66,5 +81,18 @@ mod tests {
     fn picks_least_loaded_host_with_room() {
         let s = Scheduler::new(vec![host("a", 10, 9), host("b", 10, 2), host("c", 2, 2)]);
         assert_eq!(s.pick().unwrap().name, "b");
+    }
+
+    #[test]
+    fn full_hosts_are_never_picked() {
+        let mut s = Scheduler::new(vec![host("a", 2, 0)]);
+        s.record_start("a");
+        s.record_start("a");
+        assert!(s.pick().is_none());
+        s.set_running("a", 1);
+        assert_eq!(s.pick().unwrap().name, "a");
+        s.record_stop("a");
+        s.record_stop("a");
+        assert_eq!(s.get("a").unwrap().running_vms, 0, "stop never underflows");
     }
 }

@@ -7,6 +7,7 @@
 //!   - users sign in with GitHub/Google (or email magic link)
 //!   - /.well-known/oauth-authorization-server metadata, /authorize, /token, /register
 //!   - access tokens scoped to a user/team, checked here instead of the shared token
+//!
 //! Build it on Zitadel or Ory Hydra rather than writing the token logic yourself.
 
 use axum::extract::{Request, State};

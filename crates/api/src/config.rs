@@ -1,22 +1,38 @@
+use std::time::Duration;
+
+use anyhow::{Context, Result};
 use services::ServicesConfig;
 
 #[derive(Clone)]
 pub struct Config {
     pub listen: String,
     pub hostagent_url: String,
+    /// Control-plane state (projects, deployments, jobs). Env `CA_DATABASE_URL`.
+    pub database_url: String,
     /// e.g. `apps.example.com` -> apps get `https://<name>.apps.example.com` (edge proxy TODO).
     pub apps_domain: Option<String>,
     /// Shared secret for the CLI / MCP server until real OAuth exists (see auth.rs).
     pub api_token: Option<String>,
     pub services: ServicesConfig,
+    /// Background deploy workers. 0 disables them (tests drive jobs by hand).
+    pub deploy_workers: usize,
+    /// How often to compare the database with what the host agents really run.
+    pub reconcile_interval: Duration,
 }
 
 impl Config {
-    pub fn from_env() -> Self {
+    pub fn from_env() -> Result<Self> {
         let var = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
-        Self {
+        let num = |k: &str, default: u64| -> Result<u64> {
+            var(k).map_or(Ok(default), |v| v.parse().with_context(|| format!("{k} must be a number")))
+        };
+        Ok(Self {
             listen: var("CA_API_LISTEN").unwrap_or_else(|| "127.0.0.1:8080".into()),
             hostagent_url: var("CA_HOSTAGENT_URL").unwrap_or_else(|| "http://127.0.0.1:7070".into()),
+            database_url: var("CA_DATABASE_URL").context(
+                "CA_DATABASE_URL is not set. The control plane keeps its state in Postgres, e.g. \
+                 CA_DATABASE_URL=postgres://cloud_agent:PASSWORD@127.0.0.1:5432/cloud_agent",
+            )?,
             apps_domain: var("CA_APPS_DOMAIN"),
             api_token: var("CA_API_TOKEN"),
             services: ServicesConfig {
@@ -25,6 +41,8 @@ impl Config {
                     .and_then(|p| p.parse().ok())
                     .unwrap_or(5432),
             },
-        }
+            deploy_workers: num("CA_DEPLOY_WORKERS", 4)? as usize,
+            reconcile_interval: Duration::from_secs(num("CA_RECONCILE_SECS", 30)?.max(1)),
+        })
     }
 }
