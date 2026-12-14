@@ -1,0 +1,17 @@
+[package]
+name = "cli"
+description = "`ca` command-line tool"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "ca"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+reqwest.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+analyzer.workspace = true

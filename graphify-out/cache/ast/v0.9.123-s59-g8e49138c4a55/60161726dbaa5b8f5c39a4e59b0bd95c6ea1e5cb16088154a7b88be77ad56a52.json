@@ -1,0 +1,1 @@
+{"nodes": [{"id": "pkg_guest", "label": "guest", "file_type": "code", "type": "package", "ecosystem": "cargo", "source_file": "guest/Cargo.toml", "source_location": "L1"}], "edges": []}

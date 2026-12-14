@@ -1,0 +1,16 @@
+[package]
+name = "mcp"
+description = "MCP server so AI agents (Claude, Cursor, Codex, ChatGPT) can deploy through the platform"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "ca-mcp"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+reqwest.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+analyzer.workspace = true

@@ -1,0 +1,17 @@
+agent-cloud/          # Cargo workspace
+  Cargo.toml          # [workspace] members = ["crates/*", "guest"]
+  crates/
+    api/          # control-plane HTTP API (axum)
+    hostagent/    # runs on each bare-metal server, drives Firecracker
+    builder/      # build workers
+    mcp/          # MCP server (rmcp)
+    cli/
+    firecracker/  # library: API-socket client, VM lifecycle, jailer, snapshots
+    network/      # library: tap/bridge, IP allocation, nftables
+    analyzer/     # library: repo -> manifest
+    services/     # library: postgres, valkey, ferretdb, storage, email, auth provisioners
+    scheduler/
+  guest/          # init + vsock agent baked into every rootfs (static musl binary)
+  images/         # base kernel + rootfs build scripts
+  dashboard/      # Next.js
+  deploy/         # how you install your own platform (Ansible/Nix)

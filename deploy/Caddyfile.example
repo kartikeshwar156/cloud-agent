@@ -1,0 +1,21 @@
+# Edge proxy: public HTTPS -> microVM. Today you add routes by hand; the TODO in
+# crates/api/src/routes.rs is to register them through Caddy's admin API on each deploy.
+#
+# For local testing without DNS, use http:// and add "127.0.0.1 hello.localhost" to /etc/hosts.
+
+{
+	# On-demand TLS lets Caddy fetch certificates for custom domains the first time they are hit.
+	# The "ask" endpoint must say yes only for domains your users actually added.
+	on_demand_tls {
+		ask http://127.0.0.1:8080/internal/domains/check
+	}
+}
+
+http://hello.localhost {
+	reverse_proxy 172.16.1.2:8000
+}
+
+# Production shape:
+# hello.apps.example.com {
+#	reverse_proxy 172.16.1.2:8000
+# }

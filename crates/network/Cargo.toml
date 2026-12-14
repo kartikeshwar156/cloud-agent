@@ -1,0 +1,12 @@
+[package]
+name = "network"
+description = "Per-VM tap devices, IP allocation and host firewall/NAT rules"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true

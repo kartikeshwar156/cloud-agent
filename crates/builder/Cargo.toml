@@ -1,0 +1,10 @@
+[package]
+name = "builder"
+description = "Turns a project directory into a bootable per-VM rootfs"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+tokio.workspace = true
+tracing.workspace = true

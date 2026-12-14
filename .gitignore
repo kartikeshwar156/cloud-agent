@@ -1,0 +1,6 @@
+/target
+*.ext4
+*.squashfs*
+vmlinux*
+*.id_rsa
+.env

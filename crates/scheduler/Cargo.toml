@@ -1,0 +1,8 @@
+[package]
+name = "scheduler"
+description = "Chooses which host runs a new VM"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+serde.workspace = true

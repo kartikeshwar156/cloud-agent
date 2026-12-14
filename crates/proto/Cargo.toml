@@ -1,0 +1,9 @@
+[package]
+name = "proto"
+description = "Request/response types shared by the control plane, host agent, CLI and MCP server"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+serde.workspace = true
+analyzer.workspace = true
