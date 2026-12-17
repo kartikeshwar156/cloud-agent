@@ -510,6 +510,12 @@
     "ast_hash": "8e81ccb70fd45c2377407e907ec394ce",
     "semantic_hash": ""
   },
+  "crates/api/migrations/0001_init.sql": {
+    "mtime": 1797271685.5002246,
+    "seen": 1797534451.5566332,
+    "ast_hash": "8e41fafbbf2726e60d217b7fb6506aec",
+    "semantic_hash": ""
+  },
   "crates/analyzer/tests/fixtures/node-express-mongo/package-lock.json": {
     "mtime": 1797280319.8539646,
     "seen": 1797281345.0535874,

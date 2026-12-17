@@ -148,7 +148,11 @@ Done and committed on branch `phase-1-foundations`; all manual checks in
 ## Phase 1.5: Build and run real apps ✅
 
 Done on branch `phase-1.5-build-and-health` (2026-12-15). Checks are in
-`phase_Tests/Phase_1.5_Build_and_Health.md`. Automated: 38 tests (12 control-plane, 12 analyzer
+`phase_Tests/Phase_1.5_Build_and_Health.md`; the user ran them all on real Firecracker VMs
+(2026-12-18) and they passed, except optional check 6 (shared Postgres), skipped because Phase 2
+tests app-to-database with database VMs. Two bugs found in those runs were fixed: VMs had no
+default route (network unit ran before the IP was set), and pip could not upgrade apt-installed
+packages (Python apps now use `/app/.venv`). Automated: 38 tests (12 control-plane, 12 analyzer
 fixture + unit, 9 builder/host agent/guest units, 5 others), clippy clean, plus an end-to-end run of the real
 `ca-api`, `ca` and `ca-mcp` against a fake host agent.
 
