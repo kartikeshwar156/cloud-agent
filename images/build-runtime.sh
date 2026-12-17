@@ -1,0 +1,136 @@
+#!/usr/bin/env bash
+# Build a runtime image: the base rootfs plus a language runtime, installed through chroot.
+#
+#   sudo images/build-runtime.sh python312 [BASE_ROOTFS]
+#   sudo images/build-runtime.sh node22    [BASE_ROOTFS]
+#
+# Output: $CA_IMAGES_DIR/<name>.ext4 (default /var/lib/cloud-agent/images), grown to $IMAGE_SIZE
+# (default 4G; sparse, so it only uses the space it fills). The host agent boots build VMs and
+# app VMs from it; the analyzer picks it from the project's runtime (python -> python312,
+# node -> node22). Needs internet access on the host (apt, nodejs.org). Takes a few minutes.
+#
+# Both images get build tools (gcc, make, pkg-config, libpq headers) so dependencies with
+# native code (psycopg2, bcrypt, ...) can compile in the build VM.
+set -euo pipefail
+
+RUNTIME="${1:-}"
+case "$RUNTIME" in
+  python312 | node22) ;;
+  *)
+    echo "usage: sudo $0 python312|node22 [BASE_ROOTFS]" >&2
+    exit 2
+    ;;
+esac
+if [[ $EUID -ne 0 ]]; then
+  echo "run as root: sudo $0 $*" >&2
+  exit 1
+fi
+
+# The base rootfs: argument, CA_BASE_ROOTFS, or the newest *.ext4 in the Firecracker folder of
+# the user who ran sudo (same default as scripts/dev-hostagent.sh).
+USER_HOME="$(getent passwd "${SUDO_USER:-root}" | cut -d: -f6)"
+FC_DIR="${FC_DIR:-$USER_HOME/Desktop/FireCracker_Learning}"
+BASE="${2:-${CA_BASE_ROOTFS:-$(ls "$FC_DIR"/*.ext4 2>/dev/null | sort -V | tail -1)}}"
+if [[ -z "$BASE" || ! -f "$BASE" ]]; then
+  echo "base rootfs not found; pass it as the second argument or set CA_BASE_ROOTFS" >&2
+  exit 1
+fi
+OUT_DIR="${CA_IMAGES_DIR:-/var/lib/cloud-agent/images}"
+SIZE="${IMAGE_SIZE:-4G}"
+NODE_MAJOR="${NODE_MAJOR:-22}"
+
+OUT="$OUT_DIR/$RUNTIME.ext4"
+TMP="$OUT.tmp"
+MNT="$(mktemp -d /tmp/ca-image-XXXXXX)"
+DOWNLOADS="$(mktemp -d /tmp/ca-image-dl-XXXXXX)"
+
+cleanup() {
+  for m in dev/pts dev proc sys; do
+    mountpoint -q "$MNT/$m" && umount "$MNT/$m" || true
+  done
+  mountpoint -q "$MNT" && umount "$MNT" || true
+  rmdir "$MNT" 2>/dev/null || true
+  rm -rf "$DOWNLOADS"
+  rm -f "$TMP"
+}
+trap cleanup EXIT
+
+in_chroot() {
+  chroot "$MNT" /usr/bin/env -i \
+    PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+    HOME=/root DEBIAN_FRONTEND=noninteractive LANG=C.UTF-8 \
+    /bin/bash -euo pipefail -c "$1"
+}
+
+echo "==> $RUNTIME from $BASE ($SIZE) -> $OUT"
+mkdir -p "$OUT_DIR"
+cp --sparse=always "$BASE" "$TMP"
+truncate -s "$SIZE" "$TMP"
+e2fsck -fy "$TMP" >/dev/null || [[ $? -le 1 ]] # 1 = errors corrected
+resize2fs "$TMP" >/dev/null
+
+mount -o loop "$TMP" "$MNT"
+mount -t proc proc "$MNT/proc"
+mount -t sysfs sys "$MNT/sys"
+mount --bind /dev "$MNT/dev"
+mount --bind /dev/pts "$MNT/dev/pts"
+
+# /tmp must be world-writable with the sticky bit: apt verifies signatures as the unprivileged
+# `_apt` user, which needs a temp file there. Some base images (the Firecracker CI one) ship it
+# as 0755, so `apt-get update` fails and apt falls back to stale package lists (404s). Fixing it
+# in the image also fixes /tmp for every VM booted from it.
+mkdir -p "$MNT/tmp" "$MNT/var/tmp"
+chmod 1777 "$MNT/tmp" "$MNT/var/tmp"
+
+# DNS for apt inside the chroot. ca-net.service rewrites resolv.conf when a VM boots.
+rm -f "$MNT/etc/resolv.conf"
+if [[ -s /run/systemd/resolve/resolv.conf ]]; then
+  cp /run/systemd/resolve/resolv.conf "$MNT/etc/resolv.conf"
+else
+  cp -L /etc/resolv.conf "$MNT/etc/resolv.conf"
+fi
+
+COMMON="ca-certificates curl git build-essential pkg-config libpq-dev"
+case "$RUNTIME" in
+  python312)
+    echo "==> apt: python3 (Ubuntu 24.04 ships 3.12), pip, headers, build tools"
+    in_chroot "apt-get update -q --error-on=any && apt-get install -y -q --no-install-recommends \
+      $COMMON python3 python3-pip python3-venv python3-dev \
+      && apt-get clean && rm -rf /var/lib/apt/lists/*"
+    VERSION="$(in_chroot 'python3 --version && pip3 --version | cut -d" " -f1-2')"
+    [[ "$VERSION" == "Python 3.12"* ]] || echo "warning: expected Python 3.12, got: $VERSION" >&2
+    ;;
+  node22)
+    echo "==> apt: build tools (for native npm modules)"
+    in_chroot "apt-get update -q --error-on=any && apt-get install -y -q --no-install-recommends \
+      $COMMON python3 xz-utils \
+      && apt-get clean && rm -rf /var/lib/apt/lists/*"
+    case "$(uname -m)" in
+      x86_64) ARCH=x64 ;;
+      aarch64) ARCH=arm64 ;;
+      *) echo "unsupported architecture $(uname -m)" >&2; exit 1 ;;
+    esac
+    DIST="https://nodejs.org/dist/latest-v${NODE_MAJOR}.x"
+    echo "==> node: latest v${NODE_MAJOR} from $DIST (checksum verified)"
+    curl -fsSL "$DIST/SHASUMS256.txt" -o "$DOWNLOADS/SHASUMS256.txt"
+    TARBALL="$(grep -oE "node-v${NODE_MAJOR}\.[0-9]+\.[0-9]+-linux-${ARCH}\.tar\.xz" "$DOWNLOADS/SHASUMS256.txt" | head -1)"
+    [[ -n "$TARBALL" ]] || { echo "no linux-${ARCH} tarball listed in $DIST" >&2; exit 1; }
+    curl -fsSL "$DIST/$TARBALL" -o "$DOWNLOADS/$TARBALL"
+    (cd "$DOWNLOADS" && grep " $TARBALL\$" SHASUMS256.txt | sha256sum -c --quiet -)
+    tar -xJf "$DOWNLOADS/$TARBALL" -C "$MNT/usr/local" --strip-components=1 \
+      --exclude=CHANGELOG.md --exclude=README.md --exclude=LICENSE
+    VERSION="$(in_chroot 'echo "node $(node --version), npm $(npm --version)"')"
+    ;;
+esac
+
+echo "$RUNTIME: $VERSION (built $(date -u +%Y-%m-%dT%H:%M:%SZ) from $(basename "$BASE"))" \
+  > "$MNT/etc/cloud-agent-runtime"
+echo "==> installed: $VERSION"
+
+for m in dev/pts dev proc sys; do umount "$MNT/$m"; done
+umount "$MNT"
+e2fsck -fy "$TMP" >/dev/null || [[ $? -le 1 ]]
+mv "$TMP" "$OUT"
+chmod 644 "$OUT"
+echo "==> done: $OUT ($(du -h --apparent-size "$OUT" | cut -f1) apparent, $(du -h "$OUT" | cut -f1) on disk)"
+echo "    restart the host agent if it is running; its log lists the installed images"

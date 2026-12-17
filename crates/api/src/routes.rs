@@ -5,7 +5,10 @@ use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::routing::{get, post};
 use axum::{middleware, Json, Router};
-use proto::{CreateProjectRequest, DeployRequest, Deployment, DeploymentStatus, LogsResponse, Project};
+use proto::{
+    error_code, CreateProjectRequest, DeployRequest, Deployment, DeploymentLogs, DeploymentStatus, LogKind, Project,
+    WorkloadKind,
+};
 use serde::Deserialize;
 use serde_json::json;
 
@@ -95,10 +98,15 @@ async fn deploy(
 ) -> ApiResult<(StatusCode, Json<Deployment>)> {
     let project = project(&st, &name).await?;
     if req.start_command.is_none() && project.manifest.start_command.is_none() {
-        return Err(bad_request("no start command detected; pass start_command"));
+        return Err(bad_request("no start command detected; pass start_command")
+            .code(error_code::NO_START_COMMAND)
+            .hint("deploy again with start_command, e.g. \"node server.js\" or \"python3 app.py\""));
     }
     if req.vcpus == Some(0) || req.mem_mib.is_some_and(|m| m < 128) {
         return Err(bad_request("need vcpus >= 1 and mem_mib >= 128"));
+    }
+    if req.kind == Some(WorkloadKind::Worker) && req.port.is_some() {
+        return Err(bad_request("a worker has no port; drop port, or deploy with kind web"));
     }
     // Also the VM id: name (<= 32) + '-' + 13-digit millis stays within the host agent's 48.
     let id = format!("{name}-{}", unix_millis());
@@ -139,18 +147,77 @@ async fn get_deployment(
     }
 }
 
-/// Console of the newest deployment that has a VM: the running one, or the last failed one.
-async fn logs(State(st): State<AppState>, Path(name): Path<String>) -> ApiResult<Json<LogsResponse>> {
+#[derive(Deserialize)]
+struct LogsQuery {
+    /// runtime (default) | build | deploy
+    kind: Option<String>,
+    /// A deployment id; default: the newest deployment that has this kind of log.
+    deployment: Option<String>,
+    /// Most lines to return (default 200, at most 5000).
+    lines: Option<i64>,
+}
+
+/// - `runtime`: the VM console, live while the VM exists; for a failed deployment whose VM is
+///   gone, the lines kept when it failed.
+/// - `build`: the build command's output.
+/// - `deploy`: what the pipeline did, step by step.
+async fn logs(
+    State(st): State<AppState>,
+    Path(name): Path<String>,
+    Query(q): Query<LogsQuery>,
+) -> ApiResult<Json<DeploymentLogs>> {
     project(&st, &name).await?;
-    let d = db::latest_deployment_with_vm(&st.db, &name)
-        .await?
-        .ok_or_else(|| AppError::new(StatusCode::NOT_FOUND, format!("{name} has never booted a VM")))?;
-    if matches!(d.status(), DeploymentStatus::Stopped | DeploymentStatus::Cancelled) {
-        return Err(AppError::new(StatusCode::NOT_FOUND, format!("{name} is stopped; its VM is gone")));
+    let kind = match q.kind.as_deref().unwrap_or("runtime") {
+        "runtime" => LogKind::Runtime,
+        "build" => LogKind::Build,
+        "deploy" => LogKind::Deploy,
+        other => return Err(bad_request(&format!("unknown log kind {other:?}; use runtime, build or deploy"))),
+    };
+    let limit = q.lines.unwrap_or(200).clamp(1, 5000);
+
+    let d = match &q.deployment {
+        Some(id) => match db::get_deployment(&st.db, id).await? {
+            Some(d) if d.project == name => Some(d),
+            _ => return Err(AppError::new(StatusCode::NOT_FOUND, format!("deployment {id} of {name} not found"))),
+        },
+        None => match kind {
+            LogKind::Runtime => db::latest_deployment_with_vm(&st.db, &name).await?,
+            LogKind::Build => match db::latest_with_logs(&st.db, &name, LogKind::Build).await? {
+                Some(id) => db::get_deployment(&st.db, &id).await?,
+                None => None,
+            },
+            LogKind::Deploy => db::latest_deployment(&st.db, &name).await?,
+        },
+    };
+    let Some(d) = d else {
+        let msg = match kind {
+            LogKind::Runtime => format!("{name} has never booted a VM"),
+            LogKind::Build => format!("{name} has no build logs (no deployment ran a build)"),
+            LogKind::Deploy => format!("{name} has never been deployed"),
+        };
+        return Err(AppError::new(StatusCode::NOT_FOUND, msg));
+    };
+
+    let stopped = matches!(d.status(), DeploymentStatus::Stopped | DeploymentStatus::Cancelled);
+    if kind == LogKind::Runtime && !stopped {
+        if let Some(vm) = &d.vm {
+            let agent_url = deploy::agent_url_for(&st, d.host.as_deref()).await;
+            if let Ok(live) = hostagent::logs(&st.http, &agent_url, &vm.0.id).await {
+                let lines = live.lines[live.lines.len().saturating_sub(limit as usize)..].to_vec();
+                return Ok(Json(DeploymentLogs { id: d.id, kind, source: "live".into(), lines }));
+            }
+        }
     }
-    let agent_url = deploy::agent_url_for(&st, d.host.as_deref()).await;
-    let vm_id = d.vm.as_ref().map(|v| v.0.id.clone()).unwrap_or(d.id);
-    Ok(Json(hostagent::logs(&st.http, &agent_url, &vm_id).await?))
+    let lines = db::read_logs(&st.db, &d.id, kind, limit).await?;
+    if lines.is_empty() && kind == LogKind::Runtime {
+        let msg = if stopped {
+            format!("{name} is stopped; its VM is gone")
+        } else {
+            format!("the VM of {} is gone and no console was kept", d.id)
+        };
+        return Err(AppError::new(StatusCode::NOT_FOUND, msg));
+    }
+    Ok(Json(DeploymentLogs { id: d.id, kind, source: "stored".into(), lines }))
 }
 
 async fn reconcile_now(State(st): State<AppState>) -> ApiResult<Json<Report>> {
@@ -170,5 +237,6 @@ fn not_found(name: &str) -> AppError {
 }
 
 fn bad_request(msg: &str) -> AppError {
+    // Code `invalid_request`: the caller must change the request.
     AppError::new(StatusCode::BAD_REQUEST, msg)
 }

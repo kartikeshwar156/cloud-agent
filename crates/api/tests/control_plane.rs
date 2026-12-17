@@ -4,7 +4,7 @@
 //! `postgres://postgres@127.0.0.1:5432/postgres`. Each test creates its own database named `ca_test_*` (safe to drop afterwards).
 //! Without it, these tests print SKIPPED and pass.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -12,13 +12,16 @@ use std::time::Duration;
 use api::{Config, Running};
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
-use axum::routing::get;
+use axum::routing::{delete, get, post};
 use axum::{Json, Router};
-use proto::{CreateVmRequest, LogsResponse, VmInfo};
+use proto::{BuildRequest, BuildResult, CreateVmRequest, LogsResponse, ReadyResponse, VmInfo, WorkloadKind};
 use serde_json::{json, Value};
 use sqlx::{Connection, PgConnection};
 
 // ---------------------------------------------------------------- fake host agent
+
+/// The analyzer's build command for examples/python-fastapi-postgres.
+const PY_BUILD: &str = "python3 -m venv .venv && .venv/bin/pip install -r requirements.txt";
 
 #[derive(Default)]
 struct Fake {
@@ -26,8 +29,31 @@ struct Fake {
     next_index: u8,
     /// When set, POST /vms fails with this message.
     fail_create: Option<String>,
+    /// When set, POST /vms answers this status and body (e.g. a coded error).
+    create_error: Option<(u16, Value)>,
     /// The last create request (to check env, start command, ...).
     last_create: Option<CreateVmRequest>,
+    /// Every build request, in order.
+    builds: Vec<BuildRequest>,
+    /// The build command fails (exit code 1).
+    fail_build: bool,
+    /// Successful builds not booted yet. Booting one uses it up, like the real host agent.
+    artifacts: BTreeSet<String>,
+    ready: ReadyMode,
+    ready_calls: u32,
+}
+
+#[derive(Default, Clone, Copy)]
+enum ReadyMode {
+    /// Healthy at once (web: port open; worker: active, no restarts).
+    #[default]
+    Ready,
+    /// The port never opens / the worker is never active.
+    Never,
+    /// The VM process is gone.
+    Exited,
+    /// Active, but systemd restarts it on every probe.
+    Crashloop,
 }
 
 type FakeState = Arc<Mutex<Fake>>;
@@ -35,6 +61,7 @@ type FakeState = Arc<Mutex<Fake>>;
 fn vm_info(id: &str, index: u8, port: Option<u16>) -> VmInfo {
     VmInfo {
         id: id.into(),
+        kind: if port.is_some() { WorkloadKind::Web } else { WorkloadKind::Worker },
         index,
         tap: format!("fc-tap{index}"),
         host_ip: format!("172.16.{index}.1"),
@@ -61,13 +88,68 @@ async fn spawn_fake_hostagent() -> (String, FakeState) {
                 if let Some(msg) = f.fail_create.clone() {
                     return Err((StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": msg }))));
                 }
+                if let Some((status, body)) = f.create_error.clone() {
+                    return Err((StatusCode::from_u16(status).unwrap(), Json(body)));
+                }
                 if f.vms.contains_key(&req.id) {
                     return Err((StatusCode::CONFLICT, Json(json!({ "error": "exists" }))));
                 }
+                if let Some(a) = &req.artifact {
+                    if !f.artifacts.remove(a) {
+                        let body = json!({ "error": format!("build artifact {a} does not exist"), "code": "artifact_missing" });
+                        return Err((StatusCode::UNPROCESSABLE_ENTITY, Json(body)));
+                    }
+                }
                 f.next_index += 1;
-                let vm = vm_info(&req.id, f.next_index, req.port);
+                let port = if req.kind == WorkloadKind::Web { req.port } else { None };
+                let vm = vm_info(&req.id, f.next_index, port);
                 f.vms.insert(req.id, vm.clone());
                 Ok((StatusCode::CREATED, Json(vm)))
+            }),
+        )
+        .route(
+            "/builds",
+            post(|State(f): State<FakeState>, Json(req): Json<BuildRequest>| async move {
+                let mut f = f.lock().unwrap();
+                f.builds.push(req.clone());
+                let mut log = vec![format!("+ {}", req.command)];
+                let result = if f.fail_build {
+                    log.push("ERROR: No matching distribution found for nope==9.9".into());
+                    BuildResult { id: req.id, ok: false, exit_code: Some(1), duration_ms: 1200, log, error: Some("build command exited with code 1".into()) }
+                } else {
+                    log.push("Successfully installed fastapi uvicorn psycopg2-binary".into());
+                    f.artifacts.insert(req.id.clone());
+                    BuildResult { id: req.id, ok: true, exit_code: Some(0), duration_ms: 3400, log, error: None }
+                };
+                Json(result)
+            }),
+        )
+        .route(
+            "/builds/{id}",
+            delete(|State(f): State<FakeState>, Path(id): Path<String>| async move {
+                if f.lock().unwrap().artifacts.remove(&id) { StatusCode::NO_CONTENT } else { StatusCode::NOT_FOUND }
+            }),
+        )
+        .route(
+            "/vms/{id}/ready",
+            get(|State(f): State<FakeState>, Path(id): Path<String>| async move {
+                let mut f = f.lock().unwrap();
+                let Some(vm) = f.vms.get(&id).cloned() else { return Err(StatusCode::NOT_FOUND) };
+                f.ready_calls += 1;
+                let mut r = ReadyResponse { id, ready: true, exited: false, app_restarts: Some(0), detail: "ok".into() };
+                match f.ready {
+                    ReadyMode::Ready => {}
+                    ReadyMode::Never => {
+                        r.ready = false;
+                        r.detail = format!("nothing answers on {}:{} yet (connection refused)", vm.guest_ip, vm.port.unwrap_or(0));
+                    }
+                    ReadyMode::Exited => {
+                        r.ready = false;
+                        r.exited = true;
+                    }
+                    ReadyMode::Crashloop => r.app_restarts = Some(f.ready_calls),
+                }
+                Ok(Json(r))
             }),
         )
         .route(
@@ -133,6 +215,9 @@ fn config(db_url: &str, hostagent_url: &str, workers: usize) -> Config {
         deploy_workers: workers,
         // Tests call /admin/reconcile themselves.
         reconcile_interval: Duration::from_secs(3600),
+        health_timeout: Duration::from_secs(2),
+        worker_stable: Duration::from_millis(300),
+        build_timeout: Duration::from_secs(60),
     }
 }
 
@@ -173,13 +258,23 @@ impl Harness {
     }
 
     async fn create_hello(&self, name: &str) {
-        let (s, v) = self.post("/projects", json!({ "name": name, "path": example_path() })).await;
+        self.create(name, "hello-python").await;
+    }
+
+    async fn create(&self, name: &str, example: &str) {
+        let (s, v) = self.post("/projects", json!({ "name": name, "path": example_dir(example) })).await;
         assert_eq!(s, StatusCode::CREATED, "{v}");
     }
 
     /// Queues a deploy and returns its id.
     async fn deploy(&self, name: &str) -> String {
-        let (s, v) = self.post(&format!("/projects/{name}/deploy"), json!({})).await;
+        self.deploy_with(name, json!({})).await
+    }
+
+    async fn deploy_with(&self, name: &str, body: Value) -> String {
+        // Deployment ids carry the millisecond; keep them distinct.
+        tokio::time::sleep(Duration::from_millis(3)).await;
+        let (s, v) = self.post(&format!("/projects/{name}/deploy"), body).await;
         assert_eq!(s, StatusCode::ACCEPTED, "{v}");
         assert_eq!(v["status"], "queued");
         v["id"].as_str().unwrap().to_string()
@@ -189,12 +284,17 @@ impl Harness {
         for _ in 0..100 {
             let (s, v) = self.get(&format!("/projects/{name}/deployments/{id}")).await;
             assert_eq!(s, StatusCode::OK, "{v}");
-            if !matches!(v["status"].as_str(), Some("queued" | "provisioning" | "booting")) {
+            let status = proto::DeploymentStatus::parse(v["status"].as_str().unwrap()).unwrap();
+            if status.is_settled() {
                 return v;
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
         panic!("deployment {id} did not settle");
+    }
+
+    async fn logs(&self, name: &str, query: &str) -> (StatusCode, Value) {
+        self.get(&format!("/projects/{name}/logs?{query}")).await
     }
 
     fn vm_ids(&self) -> Vec<String> {
@@ -203,8 +303,16 @@ impl Harness {
 }
 
 fn example_path() -> String {
-    let p = concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples/hello-python");
+    example_dir("hello-python")
+}
+
+fn example_dir(name: &str) -> String {
+    let p = format!("{}/../../examples/{name}", env!("CARGO_MANIFEST_DIR"));
     std::fs::canonicalize(p).unwrap().to_string_lossy().into_owned()
+}
+
+fn lines(v: &Value) -> Vec<String> {
+    v["lines"].as_array().unwrap().iter().map(|l| l.as_str().unwrap().to_string()).collect()
 }
 
 // ---------------------------------------------------------------- tests
@@ -245,6 +353,12 @@ async fn deploy_runs_in_background_and_replaces_the_previous_vm() {
     let (s, logs) = h.get("/projects/hello/logs").await;
     assert_eq!(s, StatusCode::OK);
     assert_eq!(logs["lines"][0], format!("console of {second}"));
+    assert_eq!(logs["source"], "live");
+    // hello-python has nothing to install: no build, booted straight from the runtime image.
+    assert!(h.fake.lock().unwrap().builds.is_empty());
+    let sent = h.fake.lock().unwrap().last_create.clone().unwrap();
+    assert_eq!((sent.image.as_deref(), sent.artifact.as_deref()), (Some("python312"), None));
+    assert!(d["build"].is_null());
 
     // Stop: VM gone, project has no deployment, history says stopped.
     let (s, _) = h.call(reqwest::Method::DELETE, "/projects/hello/deploy", None).await;
@@ -271,6 +385,7 @@ async fn a_failed_boot_is_recorded_with_its_error() {
     let d = h.wait_settled("broken", &id).await;
     assert_eq!(d["status"], "failed");
     assert!(d["error"].as_str().unwrap().contains("firecracker exploded"), "{d}");
+    assert_eq!(d["error_code"], "boot_failed");
     let (_, p) = h.get("/projects/broken").await;
     assert!(p["deployment"].is_null());
 
@@ -329,6 +444,7 @@ async fn reconcile_marks_lost_vms_and_removes_leftovers() {
     let d = h.wait_settled("rec", &new).await;
     assert_eq!(d["status"], "failed");
     assert!(d["error"].as_str().unwrap().contains("no longer on host"));
+    assert_eq!(d["error_code"], "vm_lost");
     let (_, p) = h.get("/projects/rec").await;
     assert!(p["deployment"].is_null());
 
@@ -395,7 +511,201 @@ async fn bad_requests_are_rejected_before_queueing() {
     let (s, v) = h.post("/projects/empty/deploy", json!({})).await;
     assert_eq!(s, StatusCode::BAD_REQUEST);
     assert!(v["error"].as_str().unwrap().contains("start command"));
+    assert_eq!(v["code"], "no_start_command", "needs input: the caller must supply a start command");
+    assert!(v["hint"].as_str().unwrap().contains("start_command"));
+
+    // Every error has a code.
+    let (s, v) = h.post("/projects/nope/deploy", json!({})).await;
+    assert_eq!((s, v["code"].as_str()), (StatusCode::NOT_FOUND, Some("not_found")));
+    let (s, v) = h.post("/projects/v/deploy", json!({ "kind": "worker", "port": 80 })).await;
+    assert_eq!((s, v["code"].as_str()), (StatusCode::BAD_REQUEST, Some("invalid_request")));
+    let (s, v) = h.logs("v", "kind=nonsense").await;
+    assert_eq!((s, v["code"].as_str()), (StatusCode::BAD_REQUEST, Some("invalid_request")));
+    let (s, v) = h.logs("v", "kind=build").await;
+    assert_eq!((s, v["code"].as_str()), (StatusCode::NOT_FOUND, Some("not_found")));
     let (s, _) = h.get("/projects/v/deployments/v-123").await;
     assert_eq!(s, StatusCode::NOT_FOUND);
     let _ = std::fs::remove_dir_all(empty);
+}
+
+#[tokio::test]
+async fn dependencies_are_built_in_a_build_vm_and_the_app_boots_from_the_artifact() {
+    let Some(h) = harness(1).await else { return };
+    h.create("api", "python-fastapi-postgres").await;
+    let id = h.deploy("api").await;
+    let d = h.wait_settled("api", &id).await;
+    assert_eq!(d["status"], "running", "{d}");
+
+    // The build ran on the runtime image with the detected command, under the deployment id.
+    let (build, create) = {
+        let f = h.fake.lock().unwrap();
+        (f.builds[0].clone(), f.last_create.clone().unwrap())
+    };
+    assert_eq!(build.id, id);
+    assert_eq!(build.image.as_deref(), Some("python312"));
+    assert_eq!(build.command, PY_BUILD);
+    assert_eq!(build.app_dir, example_dir("python-fastapi-postgres"));
+    // The VM booted the artifact, not the image; the artifact was used up.
+    assert_eq!((create.artifact.as_deref(), create.image.as_deref()), (Some(id.as_str()), None));
+    assert_eq!(create.start_command.as_deref(), Some("uvicorn main:app --host 0.0.0.0 --port 8000"));
+    assert!(h.fake.lock().unwrap().artifacts.is_empty());
+
+    assert_eq!(d["build"]["ok"], true);
+    assert_eq!(d["build"]["exit_code"], 0);
+    assert_eq!(d["build"]["command"], PY_BUILD);
+    assert_eq!(d["build"]["duration_ms"], 3400);
+
+    // Build output is kept; the deploy log tells the story.
+    let (s, b) = h.logs("api", "kind=build").await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert_eq!((b["id"].as_str(), b["source"].as_str()), (Some(id.as_str()), Some("stored")));
+    assert_eq!(lines(&b), vec![format!("+ {PY_BUILD}").as_str(), "Successfully installed fastapi uvicorn psycopg2-binary"]);
+    let (_, ev) = h.logs("api", "kind=deploy").await;
+    let ev = lines(&ev).join("\n");
+    for step in ["building on local with image python312", "build succeeded in 3.4s", "VM booted", "healthy after", "now serving"] {
+        assert!(ev.contains(step), "missing {step:?} in:\n{ev}");
+    }
+
+    // An explicit build command wins; "" skips the build.
+    let id2 = h.deploy_with("api", json!({ "build_command": "pip install fastapi" })).await;
+    assert_eq!(h.wait_settled("api", &id2).await["status"], "running");
+    let id3 = h.deploy_with("api", json!({ "build_command": "" })).await;
+    assert_eq!(h.wait_settled("api", &id3).await["status"], "running");
+    let f = h.fake.lock().unwrap();
+    let commands: Vec<&str> = f.builds.iter().map(|b| b.command.as_str()).collect();
+    assert!(commands.contains(&"pip install fastapi"), "{commands:?}");
+    assert_eq!(f.last_create.as_ref().unwrap().image.as_deref(), Some("python312"), "no build: boots the image");
+    assert_eq!(f.last_create.as_ref().unwrap().artifact, None);
+}
+
+#[tokio::test]
+async fn a_failed_build_reports_its_output_and_the_previous_deployment_keeps_serving() {
+    let Some(h) = harness(1).await else { return };
+    h.create("api", "python-fastapi-postgres").await;
+    let good = h.deploy("api").await;
+    assert_eq!(h.wait_settled("api", &good).await["status"], "running");
+
+    h.fake.lock().unwrap().fail_build = true;
+    let bad = h.deploy("api").await;
+    let d = h.wait_settled("api", &bad).await;
+    assert_eq!(d["status"], "failed");
+    assert_eq!(d["error_code"], "build_failed");
+    let err = d["error"].as_str().unwrap();
+    assert!(err.contains("build command exited with code 1"), "{err}");
+    assert!(err.contains("No matching distribution found for nope==9.9"), "the error carries the tail: {err}");
+    assert_eq!(d["build"]["ok"], false);
+    assert_eq!(d["build"]["exit_code"], 1);
+    assert!(d["vm"].is_null(), "a failed build never boots a VM");
+
+    // The app is untouched.
+    let (_, p) = h.get("/projects/api").await;
+    assert_eq!(p["deployment"]["id"], good.as_str());
+    assert_eq!(p["deployment"]["status"], "running");
+    assert_eq!(h.vm_ids(), vec![good.clone()]);
+
+    // `ca logs --kind build` shows the newest build: the failed one.
+    let (_, b) = h.logs("api", "kind=build").await;
+    assert_eq!(b["id"], bad.as_str());
+    assert!(lines(&b).iter().any(|l| l.contains("No matching distribution")));
+    let (_, b) = h.logs("api", &format!("kind=build&deployment={good}")).await;
+    assert!(lines(&b).iter().any(|l| l.contains("Successfully installed")));
+    let (_, ev) = h.logs("api", "kind=deploy").await;
+    assert!(lines(&ev).last().unwrap().contains("failed (build_failed)"), "{ev}");
+}
+
+#[tokio::test]
+async fn an_app_that_never_answers_fails_its_health_check_and_keeps_its_console() {
+    let Some(h) = harness(1).await else { return };
+    h.create_hello("hc").await;
+    let good = h.deploy("hc").await;
+    assert_eq!(h.wait_settled("hc", &good).await["status"], "running");
+
+    h.fake.lock().unwrap().ready = ReadyMode::Never;
+    let bad = h.deploy_with("hc", json!({ "port": 9999 })).await;
+    let d = h.wait_settled("hc", &bad).await;
+    assert_eq!(d["status"], "failed", "{d}");
+    assert_eq!(d["error_code"], "health_check_failed");
+    let err = d["error"].as_str().unwrap();
+    assert!(err.contains("did not answer on port 9999 within 2s"), "{err}");
+    assert!(err.contains("nothing answers on"), "the last probe says why: {err}");
+    assert!(err.contains(&format!("console of {bad}")), "and the console tail: {err}");
+
+    // The previous deployment still serves; the failed VM is kept for its logs.
+    let (_, p) = h.get("/projects/hc").await;
+    assert_eq!(p["deployment"]["id"], good.as_str());
+    assert_eq!(h.vm_ids(), vec![good.clone(), bad.clone()]);
+    let (_, live) = h.logs("hc", &format!("deployment={bad}")).await;
+    assert_eq!(live["source"], "live");
+
+    // Once the VM is gone, the console kept at failure time is served instead.
+    h.fake.lock().unwrap().vms.remove(&bad);
+    let (s, stored) = h.logs("hc", &format!("kind=runtime&deployment={bad}")).await;
+    assert_eq!(s, StatusCode::OK, "{stored}");
+    assert_eq!(stored["source"], "stored");
+    assert_eq!(lines(&stored), vec![format!("console of {bad}")]);
+
+    // A VM that exits fails at once, without waiting for the timeout.
+    h.fake.lock().unwrap().ready = ReadyMode::Exited;
+    let gone = h.deploy("hc").await;
+    let d = h.wait_settled("hc", &gone).await;
+    assert_eq!(d["error_code"], "health_check_failed");
+    assert!(d["error"].as_str().unwrap().contains("the VM exited"), "{d}");
+}
+
+#[tokio::test]
+async fn workers_have_no_port_and_must_stay_up() {
+    let Some(h) = harness(1).await else { return };
+    h.create("jobs", "python-worker").await;
+    let id = h.deploy_with("jobs", json!({ "kind": "worker" })).await;
+    let d = h.wait_settled("jobs", &id).await;
+    assert_eq!(d["status"], "running", "{d}");
+    assert_eq!(d["kind"], "worker");
+    assert!(d["internal_url"].is_null() && d["public_url"].is_null(), "{d}");
+    assert!(d["vm"]["port"].is_null());
+    let sent = h.fake.lock().unwrap().last_create.clone().unwrap();
+    assert_eq!((sent.kind, sent.port), (WorkloadKind::Worker, None));
+    assert_eq!(sent.start_command.as_deref(), Some("python3 main.py"));
+    assert!(h.fake.lock().unwrap().ready_calls >= 2, "stable for a while, not one probe");
+
+    // A worker that systemd keeps restarting never counts as up.
+    h.fake.lock().unwrap().ready = ReadyMode::Crashloop;
+    let bad = h.deploy_with("jobs", json!({ "kind": "worker" })).await;
+    let d = h.wait_settled("jobs", &bad).await;
+    assert_eq!(d["error_code"], "health_check_failed", "{d}");
+    assert!(d["error"].as_str().unwrap().contains("did not stay up"), "{d}");
+    let (_, p) = h.get("/projects/jobs").await;
+    assert_eq!(p["deployment"]["id"], id.as_str(), "the running worker was kept");
+}
+
+#[tokio::test]
+async fn a_missing_runtime_image_is_reported_with_its_code() {
+    let Some(h) = harness(1).await else { return };
+    h.create_hello("img").await;
+    h.fake.lock().unwrap().create_error = Some((
+        422,
+        json!({ "error": "runtime image python312 is not installed on this host", "code": "image_missing" }),
+    ));
+    let id = h.deploy("img").await;
+    let d = h.wait_settled("img", &id).await;
+    assert_eq!(d["error_code"], "image_missing", "{d}");
+    assert!(d["error"].as_str().unwrap().contains("python312 is not installed"));
+}
+
+#[tokio::test]
+async fn a_deploy_interrupted_while_building_builds_again_after_a_restart() {
+    let Some(h) = harness(0).await else { return };
+    h.create("api", "python-fastapi-postgres").await;
+    let id = h.deploy("api").await;
+    let db = h.running.state.db.clone();
+    // As if a worker had claimed it and crashed during the build.
+    api::jobs::claim(&db).await.unwrap().unwrap();
+    sqlx::query("UPDATE deployments SET status = 'building' WHERE id = $1").bind(&id).execute(&db).await.unwrap();
+
+    let Harness { db_url, fake_url, fake, running, http, .. } = h;
+    drop(running);
+    let (api2, running2) = serve(config(&db_url, &fake_url, 1)).await;
+    let h2 = Harness { api: api2, http, fake, fake_url, db_url, running: running2 };
+    let d = h2.wait_settled("api", &id).await;
+    assert_eq!(d["status"], "running", "{d}");
+    assert_eq!(h2.fake.lock().unwrap().builds.len(), 1);
 }

@@ -16,10 +16,12 @@ Firecracker microVM. Written in Rust. See `Startup_Plan_Agent_Cloud.md` for the 
                          │      ▼
                          │   ca-hostagent  (root, :7070, one per server)
                          │      │ network  → fc-tapN, 172.16.N.0/30, NAT, isolation
-                         │      │ builder  → copy rootfs, bake /app + env + systemd units
+                         │      │ builder  → build VM: runtime image + /app, npm ci / pip install
+                         │      │            then bake env + systemd units into the artifact
                          │      │ firecracker → API socket: machine-config, boot, drive, net, start
                          │      ▼
                          └─► microVM: systemd → ca-net, ca-app (your app), ca-guest (:9000)
+                                ▲ health check: app port from the host (web) / ca-app stays up (worker)
 ```
 
 ## What works and what is stubbed
@@ -28,17 +30,19 @@ Firecracker microVM. Written in Rust. See `Startup_Plan_Agent_Cloud.md` for the 
 |---|---|---|
 | Firecracker API client, boot, pause/resume, snapshot | `crates/firecracker` | working (not yet under `jailer`) |
 | Tap devices, IP plan, NAT, VM-to-VM isolation | `crates/network` | working (shells out to `ip`/`iptables`) |
-| Repo analyzer: runtime, start cmd, port, SQL/NoSQL/cache/storage/email/auth needs | `crates/analyzer` | working for Node and Python |
-| Bake app + env + systemd units into a per-VM rootfs | `crates/builder` | working (no dependency install yet) |
-| Host agent HTTP API | `crates/hostagent` | working |
-| Control plane: projects, deploy history, logs, stop | `crates/api` | working, state in Postgres |
+| Repo analyzer: runtime, image, build + start cmd, port, SQL/NoSQL/cache/storage/email/auth needs | `crates/analyzer` | working for Node and Python |
+| Runtime images `python312`, `node22` (base rootfs + runtime, via chroot) | `images/build-runtime.sh` | working |
+| Build VM (installs dependencies), then bake env + systemd units into the artifact | `crates/builder` | working |
+| Host agent HTTP API (VMs, builds, readiness probes) | `crates/hostagent` | working |
+| Control plane: projects, deploy history, build/runtime/deploy logs, stop | `crates/api` | working, state in Postgres |
 | Background deploy jobs (`SKIP LOCKED` queue), crash recovery, reconcile with host agents | `crates/api` | working |
+| Health checks (web: port answers; worker: stays up); old deployment serves until the new one is healthy | `crates/api` | working |
 | Postgres per project (role + database + `DATABASE_URL`) | `crates/services` | working against a shared Postgres |
 | Valkey, FerretDB (Mongo), MySQL, S3 storage, email, app auth | `crates/services` | stubs with a written plan in each file |
 | Platform OAuth 2.1 (needed for remote MCP connectors) | `crates/api/src/auth.rs` | shared bearer token for now |
 | MCP server (stdio) | `crates/mcp` | working, 8 tools |
-| CLI `ca` | `crates/cli` | working |
-| Guest agent `/health` | `guest` | working (TCP; vsock is the next step) |
+| CLI `ca` (`--format json`, exit codes 0 live / 1 failed / 2 needs input) | `crates/cli` | working |
+| Guest agent `/health`, `/ready?check=tcp:PORT` | `guest` | working (TCP; vsock is the next step) |
 | Scheduler | `crates/scheduler` | single host |
 | Edge proxy / TLS / domains | `deploy/Caddyfile.example` | manual |
 | Dashboard | `dashboard/` | not started |
@@ -67,12 +71,19 @@ These commands will install the 'build-essential' from ubuntu servers
 The first build may show compile errors. This code was written without a compiler available,
 so paste them to Claude and they will be fixed.
 
-Optional: build the in-VM guest agent as a static binary. The host agent installs it in every VM
-when the file exists.
+Add the musl target once. `scripts/dev-hostagent.sh` then builds the in-VM guest agent as a
+static binary, and the host agent installs it in every VM (health checks of workers need it):
 
 ```bash
 rustup target add x86_64-unknown-linux-musl
-cargo build --release -p guest --target x86_64-unknown-linux-musl
+```
+
+Build the runtime images once (a few minutes each, needs internet). Apps boot from them: Python
+apps from `python312`, Node apps from `node22`:
+
+```bash
+sudo images/build-runtime.sh python312
+sudo images/build-runtime.sh node22
 ```
 
 ### 2. Run the host agent (terminal 1, needs sudo)
@@ -123,17 +134,19 @@ export CA_DATABASE_URL=postgres://cloud_agent:devpassword@127.0.0.1:5432/cloud_a
 
 ```bash
 alias ca="$PWD/target/debug/ca"
-ca analyze examples/hello-python     # Python, "python3 app.py", port 8000, needs postgres
-ca create hello examples/hello-python
-ca deploy hello                      # queues, waits, prints the deployment (status running + internal_url)
-ca deployments hello                 # deployment history
+ca analyze examples/python-fastapi-postgres   # python312, "python3 -m venv .venv && .venv/bin/pip install -r requirements.txt", uvicorn, port 8000
+ca create api examples/python-fastapi-postgres
+ca deploy api                        # queued -> building -> booting -> running (healthy), or failed + error_code
+ca deployments api                   # deployment history
 curl http://172.16.1.2:8000          # use the internal_url from the deploy output
-ca logs hello
-ca stop hello
+ca logs api --kind build             # pip output; --kind runtime (VM console, default) or deploy (pipeline steps)
+ca stop api
 ```
 
-The example needs `python3` inside the base rootfs. If it is missing, install it once into
-`ubuntu-24.04.ext4`.
+Other examples: `examples/hello-python` (no dependencies, no build step),
+`examples/node-express-pg` (`npm install`), `examples/python-worker` (`ca deploy NAME --kind worker`).
+`ca --format json ...` prints one JSON document; the exit code says what happened (0 running,
+1 failed, 2 the request needs more input).
 
 The app's own Postgres shows as `pending` until you give the control plane an admin URL for the
 shared Postgres:
@@ -146,7 +159,7 @@ sudo systemctl restart postgresql
 CA_POSTGRES_ADMIN_URL=postgres://postgres:devpassword@127.0.0.1:5432/postgres ./scripts/dev-api.sh
 ```
 
-Then `ca deploy hello` again, and the app reports `"database_configured": true`.
+Then `ca deploy api` again, and the app reports the database version.
 
 ### 5. Let Claude Code deploy for you
 
@@ -154,7 +167,7 @@ Then `ca deploy hello` again, and the app reports `"database_configured": true`.
 claude mcp add cloud-agent -e CA_API_URL=http://127.0.0.1:8080 -- ~/Desktop/cloud-agent/target/debug/ca-mcp
 ```
 
-Then, in Claude Code: *"deploy ~/Desktop/cloud-agent/examples/hello-python on cloud-agent"*.
+Then, in Claude Code: *"deploy ~/Desktop/cloud-agent/examples/python-fastapi-postgres on cloud-agent"*.
 
 ## Code graph (Graphify)
 
@@ -168,8 +181,10 @@ graph instead of grepping, for example `graphify query "how does a deploy reach 
 ```bash
 cargo test                                   # unit + analyzer fixture tests
 # control-plane tests need a Postgres role that may CREATE DATABASE:
-CA_TEST_DATABASE_URL=postgres://postgres:PASSWORD@127.0.0.1:5432/postgres cargo test -p api
+CA_TEST_DATABASE_URL=postgres://cloud_agent:devpassword@127.0.0.1:5432/cloud_agent cargo test -p api
 ```
+
+Manual checks per phase (real Firecracker, needs sudo) are in `phase_Tests/`.
 
 ## Environment variables
 
@@ -177,27 +192,33 @@ CA_TEST_DATABASE_URL=postgres://postgres:PASSWORD@127.0.0.1:5432/postgres cargo 
 |---|---|---|
 | `CA_FIRECRACKER_BIN`, `CA_KERNEL`, `CA_BASE_ROOTFS` | host agent | required (set by the dev script) |
 | `CA_WORK_DIR` | host agent | `/var/lib/cloud-agent/vms` |
-| `CA_GUEST_AGENT_BIN` | host agent | unset (skip) |
+| `CA_IMAGES_DIR` | host agent, `images/build-runtime.sh` | `/var/lib/cloud-agent/images` |
+| `CA_ARTIFACTS_DIR` | host agent | `/var/lib/cloud-agent/artifacts` |
+| `CA_GUEST_AGENT_BIN` | host agent | set by the dev script when the musl build exists |
 | `CA_HOSTAGENT_LISTEN` | host agent | `127.0.0.1:7070` |
 | `CA_GUEST_NAMESERVER` | host agent | `1.1.1.1` |
 | `CA_API_LISTEN` | api | `127.0.0.1:8080` |
 | `CA_DATABASE_URL` | api | required (control-plane state) |
 | `CA_DEPLOY_WORKERS` | api | `4` |
 | `CA_RECONCILE_SECS` | api | `30` |
+| `CA_HEALTH_TIMEOUT_SECS` | api | `90` (a new VM must pass its health check within this) |
+| `CA_WORKER_STABLE_SECS` | api | `10` (a worker must stay up this long) |
+| `CA_BUILD_TIMEOUT_SECS` | api | `900` |
 | `CA_TEST_DATABASE_URL` | `cargo test -p api` | unset (control-plane tests print SKIPPED) |
 | `CA_HOSTAGENT_URL` | api, cli | `http://127.0.0.1:7070` |
 | `CA_API_TOKEN` | api, cli, mcp | unset (no auth) |
 | `CA_POSTGRES_ADMIN_URL`, `CA_POSTGRES_PORT` | api | unset, `5432` |
 | `CA_APPS_DOMAIN` | api | unset |
 | `CA_API_URL` | cli, mcp | `http://127.0.0.1:8080` |
+| `CA_FORMAT` | cli | `text` (`json`: one JSON document on stdout) |
 
-## Suggested order to finish it
+## Roadmap
 
-1. Get it compiling and the example deploying end to end.
-2. Jailer + cgroups for every VM (`crates/firecracker`). This is the security boundary.
-3. Builder installs dependencies (`npm ci`, `pip install`) inside a build VM, plus runtime images (`images/`).
-4. Edge proxy: register routes with Caddy's admin API on deploy, so apps get `https://name.domain`.
-5. ~~Persist control-plane state in Postgres~~ (done in Phase 1, see `phase_Tests/`).
-6. Valkey and FerretDB provisioners, then storage and email (`crates/services/src/*.rs`).
-7. OAuth 2.1 + remote MCP transport, so Claude.ai and ChatGPT connectors work.
-8. Snapshots for fast starts and scale-to-zero, then multi-host scheduling.
+The phase plan is in `Notes/Phase_Based_Plan.md`; each finished phase has manual checks in
+`phase_Tests/`.
+
+- Phase 1 ✅ state in Postgres, background deploy jobs, crash recovery, reconcile.
+- Phase 1.5 ✅ runtime images, build VMs, health checks, workers, structured errors and exit codes.
+- Phase 2: a database per app, each in its own microVM (Postgres + pgvector, Valkey, MySQL, FerretDB).
+- Phases 3-8: real deploys (upload, zero downtime, domains), agent interface (OpenAPI, remote MCP),
+  isolation (jailer, vsock), platform (accounts, cron, storage), scale, business.

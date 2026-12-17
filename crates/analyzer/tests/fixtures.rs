@@ -20,6 +20,8 @@ fn node_express_with_mongo_storage_and_email() {
     assert_eq!(m.runtime, Runtime::Node);
     assert_eq!(m.port, 3000);
     assert_eq!(m.start_command.as_deref(), Some("node src/server.js"), "falls back to package.json main");
+    assert_eq!(m.build_command.as_deref(), Some("npm ci"), "lockfile present, no build script");
+    assert_eq!(m.image.as_deref(), Some("node22"));
     assert_eq!(kinds(&m), vec![S::Mongo, S::ObjectStorage, S::Email]);
     assert_eq!(m.env_keys, vec!["MONGODB_URI", "S3_BUCKET", "SMTP_HOST"]);
     // Evidence from both package.json and .env.example is kept.
@@ -33,6 +35,7 @@ fn nextjs_with_prisma_postgres_auth_and_redis() {
     let m = fixture("nextjs-prisma-auth");
     assert_eq!(m.runtime, Runtime::Node);
     assert_eq!(m.start_command.as_deref(), Some("npx next start -p 3000"));
+    assert_eq!(m.build_command.as_deref(), Some("npm install && npm run build"), "no lockfile; has a build script");
     assert_eq!(kinds(&m), vec![S::Postgres, S::Redis, S::Auth]);
     assert!(m.services[0].evidence.iter().any(|e| e.contains("prisma datasource provider \"postgresql\"")));
 }
@@ -44,7 +47,8 @@ fn fastapi_with_postgres_and_redis() {
     assert_eq!(m.port, 8000);
     assert_eq!(m.start_command.as_deref(), Some("uvicorn main:app --host 0.0.0.0 --port 8000"));
     assert_eq!(kinds(&m), vec![S::Postgres, S::Redis]);
-    assert!(m.notes.iter().any(|n| n.contains("pip install")));
+    assert_eq!(m.build_command.as_deref(), Some("python3 -m venv .venv && .venv/bin/pip install -r requirements.txt"));
+    assert_eq!(m.image.as_deref(), Some("python312"));
 }
 
 #[test]
@@ -72,6 +76,8 @@ fn static_site_is_served_by_python() {
     assert_eq!(m.port, 8000);
     assert_eq!(m.start_command.as_deref(), Some("python3 -m http.server 8000"));
     assert!(m.services.is_empty());
+    assert_eq!(m.build_command, None, "nothing to install");
+    assert_eq!(m.image, None, "the base rootfs has python3");
 }
 
 #[test]
@@ -88,6 +94,15 @@ fn unknown_project_asks_for_a_start_command() {
     assert_eq!(m.runtime, Runtime::Unknown);
     assert_eq!(m.start_command, None);
     assert!(m.notes.iter().any(|n| n.contains("could not detect a start command")));
+}
+
+#[test]
+fn python_without_dependencies_needs_no_build() {
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples/hello-python");
+    let m = analyze(&dir).unwrap();
+    assert_eq!(m.start_command.as_deref(), Some("python3 app.py"));
+    assert_eq!(m.build_command, None);
+    assert_eq!(m.image.as_deref(), Some("python312"));
 }
 
 #[test]

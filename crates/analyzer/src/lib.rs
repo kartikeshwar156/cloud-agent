@@ -46,10 +46,29 @@ pub struct ServiceRequirement {
     pub evidence: Vec<String>,
 }
 
+impl Runtime {
+    /// The runtime image apps of this runtime boot from (`images/build-runtime.sh <name>`).
+    /// None: the base rootfs is enough.
+    pub fn image(self) -> Option<&'static str> {
+        match self {
+            Runtime::Node => Some("node22"),
+            Runtime::Python => Some("python312"),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Manifest {
     pub name: String,
     pub runtime: Runtime,
+    /// Runtime image to build and boot from, e.g. `python312` (see [`Runtime::image`]).
+    #[serde(default)]
+    pub image: Option<String>,
+    /// Installs dependencies (and builds) inside a build VM before the app boots, e.g.
+    /// `npm ci && npm run build`. None: nothing to install.
+    #[serde(default)]
+    pub build_command: Option<String>,
     pub start_command: Option<String>,
     pub port: u16,
     pub services: Vec<ServiceRequirement>,
@@ -120,7 +139,10 @@ const PYTHON_DEPS: &[(&str, ServiceKind)] = &[
 ];
 
 /// Not services, but they decide the start command.
-const PYTHON_FRAMEWORKS: &[&str] = &["fastapi", "uvicorn", "flask", "django"];
+/// Creates the app's virtualenv (see the build command in `analyze_python`).
+const VENV: &str = "python3 -m venv .venv";
+
+const PYTHON_FRAMEWORKS: &[&str] =&["fastapi", "uvicorn", "flask", "django"];
 
 const ENV_FILES:&[&str] = &[".env.example", ".env.sample", ".env.template", ".env.local.example"];
 const COMPOSE_FILES: &[&str] = &[
@@ -158,19 +180,20 @@ pub fn analyze(dir: &Path) -> Result<Manifest> {
     let mut f = Findings::default();
     let mut runtime = Runtime::Unknown;
     let mut start_command = None;
+    let mut build_command = None;
     let mut port = 8080;
 
     if let Some(pkg) = read(&dir, "package.json") {
         runtime = Runtime::Node;
         port = 3000;
-        start_command = analyze_node(&dir, &pkg, &mut f);
+        (start_command, build_command) = analyze_node(&dir, &pkg, &mut f);
     } else if ["requirements.txt", "pyproject.toml", "Pipfile", "main.py", "app.py", "manage.py"]
         .iter()
         .any(|file| dir.join(file).exists())
     {
         runtime = Runtime::Python;
         port = 8000;
-        start_command = analyze_python(&dir, &mut f);
+        (start_command, build_command) = analyze_python(&dir, &mut f);
     } else if dir.join("go.mod").exists() {
         runtime = Runtime::Go;
         f.notes.push("Go: build with `go build -o app .` and start `./app` (builder TODO)".into());
@@ -210,6 +233,8 @@ pub fn analyze(dir: &Path) -> Result<Manifest> {
     Ok(Manifest {
         name,
         runtime,
+        image: runtime.image().map(str::to_owned),
+        build_command,
         start_command,
         port,
         services: f
@@ -225,12 +250,13 @@ pub fn analyze(dir: &Path) -> Result<Manifest> {
     })
 }
 
-fn analyze_node(dir: &Path, pkg: &str, f: &mut Findings) -> Option<String> {
+/// Returns (start command, build command).
+fn analyze_node(dir: &Path, pkg: &str, f: &mut Findings) -> (Option<String>, Option<String>) {
     let json: serde_json::Value = match serde_json::from_str(pkg) {
         Ok(v) => v,
         Err(e) => {
             f.notes.push(format!("package.json is not valid JSON: {e}"));
-            return None;
+            return (None, None);
         }
     };
     let mut deps = BTreeSet::new();
@@ -244,9 +270,23 @@ fn analyze_node(dir: &Path, pkg: &str, f: &mut Findings) -> Option<String> {
             f.add(*kind, format!("package.json dependency \"{dep}\""));
         }
     }
-    f.notes.push("Node: builder must run `npm ci && npm run build` before baking (TODO)".into());
 
-    if json["scripts"]["start"].is_string() {
+    // `npm ci` needs a lockfile; other package managers' lockfiles are ignored by npm.
+    let install = if dir.join("package-lock.json").exists() || dir.join("npm-shrinkwrap.json").exists() {
+        "npm ci"
+    } else {
+        if dir.join("yarn.lock").exists() || dir.join("pnpm-lock.yaml").exists() {
+            f.notes.push("yarn/pnpm lockfile found; installing with npm (the lockfile is not used)".into());
+        }
+        "npm install"
+    };
+    let build = if json["scripts"]["build"].is_string() {
+        format!("{install} && npm run build")
+    } else {
+        install.to_string()
+    };
+
+    let start = if json["scripts"]["start"].is_string() {
         Some("npm start".into())
     } else if deps.contains("next") {
         Some("npx next start -p 3000".into())
@@ -257,10 +297,12 @@ fn analyze_node(dir: &Path, pkg: &str, f: &mut Findings) -> Option<String> {
             .iter()
             .find(|file| dir.join(file).exists())
             .map(|file| format!("node {file}"))
-    }
+    };
+    (start, Some(build))
 }
 
-fn analyze_python(dir: &Path, f: &mut Findings) -> Option<String> {
+/// Returns (start command, build command).
+fn analyze_python(dir: &Path, f: &mut Findings) -> (Option<String>, Option<String>) {
     let mut deps = BTreeSet::new();
     if let Some(req) = read(dir, "requirements.txt") {
         for line in req.lines() {
@@ -297,12 +339,23 @@ fn analyze_python(dir: &Path, f: &mut Findings) -> Option<String> {
             f.add(*kind, format!("python dependency \"{dep}\""));
         }
     }
-    if !deps.is_empty() {
-        f.notes.push("Python: builder must `pip install -r requirements.txt` into the image (TODO)".into());
-    }
+    // Installed into a virtualenv at /app/.venv, not system-wide: the image's Python already has
+    // packages from apt (uvicorn, pydantic, ...) that pip may not upgrade ("Cannot uninstall ...
+    // installed by debian"). The build and app units put /app/.venv/bin first on PATH, so the
+    // start command (`uvicorn`, `python3`) runs from the virtualenv.
+    let build = if dir.join("requirements.txt").exists() {
+        Some(format!("{VENV} && .venv/bin/pip install -r requirements.txt"))
+    } else if dir.join("pyproject.toml").exists() {
+        Some(format!("{VENV} && .venv/bin/pip install ."))
+    } else if dir.join("Pipfile").exists() {
+        // `--system` installs into the first python3 on PATH: the virtualenv's.
+        Some(format!("{VENV} && .venv/bin/pip install pipenv && .venv/bin/pipenv install --system --deploy"))
+    } else {
+        None
+    };
 
     let entry = ["main.py", "app.py"].into_iter().find(|p| dir.join(p).exists());
-    if dir.join("manage.py").exists() {
+    let start = if dir.join("manage.py").exists() {
         Some("python3 manage.py runserver 0.0.0.0:8000".into())
     } else if deps.contains("fastapi") || deps.contains("uvicorn") {
         entry.map(|e| format!("uvicorn {}:app --host 0.0.0.0 --port 8000", e.trim_end_matches(".py")))
@@ -310,7 +363,8 @@ fn analyze_python(dir: &Path, f: &mut Findings) -> Option<String> {
         entry.map(|e| format!("flask --app {} run --host 0.0.0.0 --port 8000", e.trim_end_matches(".py")))
     } else {
         entry.map(|e| format!("python3 {e}"))
-    }
+    };
+    (start, build)
 }
 
 fn analyze_prisma(dir: &Path, f: &mut Findings) {

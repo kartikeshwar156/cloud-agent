@@ -1,5 +1,12 @@
-//! Runs inside every microVM and answers `GET /health` on port 9000 (reachable from the host
-//! through the tap network): uptime, memory, load, and whether the app service is active.
+//! Runs inside every microVM and answers on port 9000 (reachable from the host through the tap
+//! network):
+//!
+//!   GET /health                 uptime, memory, load, whether `ca-app` is active and how often
+//!                               systemd restarted it
+//!   GET /ready?check=tcp:PORT   200 if something accepts connections on 127.0.0.1:PORT, else 503
+//!
+//! The host agent's readiness probe connects to the app from the host; when that fails it asks
+//! `/ready` here, to tell "not started yet" from "listening on 127.0.0.1 only".
 //!
 //! Build it static so it runs on any rootfs:
 //!   rustup target add x86_64-unknown-linux-musl
@@ -9,8 +16,9 @@
 //! up), stream logs, run commands for debugging, report app crashes to the host agent.
 
 use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::process::Command;
+use std::time::Duration;
 
 fn main() {
     let addr = std::env::var("CA_GUEST_LISTEN").unwrap_or_else(|_| "0.0.0.0:9000".into());
@@ -33,8 +41,10 @@ fn handle(mut stream: TcpStream) {
     let request = String::from_utf8_lossy(&buf[..n]);
     let path = request.split_whitespace().nth(1).unwrap_or("/");
 
-    let (status, body) = match path {
+    let (route, query) = path.split_once('?').unwrap_or((path, ""));
+    let (status, body) = match route {
         "/health" => ("200 OK", health()),
+        "/ready" => ready(query),
         _ => ("404 Not Found", "{\"error\":\"not found\"}".to_string()),
     };
     let _ = write!(
@@ -60,9 +70,43 @@ fn health() -> String {
         .status()
         .map(|s| s.success())
         .unwrap_or(false);
+    let app_restarts = Command::new("systemctl")
+        .args(["show", "ca-app.service", "--property=NRestarts", "--value"])
+        .output()
+        .ok()
+        .and_then(|o| String::from_utf8_lossy(&o.stdout).trim().parse::<u32>().ok())
+        .map_or("null".to_string(), |n| n.to_string());
     format!(
-        "{{\"ok\":true,\"uptime_seconds\":{uptime},\"load_1m\":{load},\"mem_available_kb\":{mem_available_kb},\"app_active\":{app_active}}}"
+        "{{\"ok\":true,\"uptime_seconds\":{uptime},\"load_1m\":{load},\"mem_available_kb\":{mem_available_kb},\"app_active\":{app_active},\"app_restarts\":{app_restarts}}}"
     )
+}
+
+/// `check=tcp:PORT`: can we connect to the app from inside the VM?
+fn ready(query: &str) -> (&'static str, String) {
+    let Some(port) = parse_tcp_check(query) else {
+        return ("400 Bad Request", "{\"error\":\"use ?check=tcp:PORT\"}".to_string());
+    };
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    match TcpStream::connect_timeout(&addr, Duration::from_secs(1)) {
+        Ok(_) => ("200 OK", format!("{{\"ready\":true,\"check\":\"tcp:{port}\"}}")),
+        Err(e) => (
+            "503 Service Unavailable",
+            format!("{{\"ready\":false,\"check\":\"tcp:{port}\",\"detail\":\"{}\"}}", json_escape(&e.to_string())),
+        ),
+    }
+}
+
+fn parse_tcp_check(query: &str) -> Option<u16> {
+    query
+        .split('&')
+        .find_map(|kv| kv.strip_prefix("check="))
+        .and_then(|c| c.strip_prefix("tcp:").or_else(|| c.strip_prefix("tcp%3A")))
+        .and_then(|p| p.parse().ok())
+        .filter(|p| *p > 0)
+}
+
+fn json_escape(s: &str) -> String {
+    s.replace('\\', "\\\\").replace('"', "\\\"")
 }
 
 fn read_first_field(path: &str) -> Option<String> {
@@ -71,4 +115,30 @@ fn read_first_field(path: &str) -> Option<String> {
         .split_whitespace()
         .next()
         .map(str::to_owned)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tcp_checks_are_parsed() {
+        assert_eq!(parse_tcp_check("check=tcp:8000"), Some(8000));
+        assert_eq!(parse_tcp_check("x=1&check=tcp%3A3000"), Some(3000));
+        assert_eq!(parse_tcp_check("check=tcp:0"), None);
+        assert_eq!(parse_tcp_check("check=pg"), None);
+        assert_eq!(parse_tcp_check(""), None);
+    }
+
+    #[test]
+    fn ready_reports_a_listener() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (status, body) = ready(&format!("check=tcp:{port}"));
+        assert_eq!(status, "200 OK", "{body}");
+        drop(listener);
+        let (status, body) = ready(&format!("check=tcp:{port}"));
+        assert_eq!(status, "503 Service Unavailable");
+        assert!(body.contains("\"ready\":false"), "{body}");
+    }
 }

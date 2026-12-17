@@ -18,6 +18,13 @@ pub struct Config {
     pub deploy_workers: usize,
     /// How often to compare the database with what the host agents really run.
     pub reconcile_interval: Duration,
+    /// How long a new VM has to pass its health check. Env `CA_HEALTH_TIMEOUT_SECS` (90).
+    pub health_timeout: Duration,
+    /// A worker is healthy once `ca-app` has stayed up this long without a restart.
+    /// Env `CA_WORKER_STABLE_SECS` (10).
+    pub worker_stable: Duration,
+    /// Longest a build may run. Env `CA_BUILD_TIMEOUT_SECS` (900).
+    pub build_timeout: Duration,
 }
 
 impl Config {
@@ -43,6 +50,9 @@ impl Config {
             },
             deploy_workers: num("CA_DEPLOY_WORKERS", 4)? as usize,
             reconcile_interval: Duration::from_secs(num("CA_RECONCILE_SECS", 30)?.max(1)),
+            health_timeout: Duration::from_secs(num("CA_HEALTH_TIMEOUT_SECS", 90)?.max(1)),
+            worker_stable: Duration::from_secs(num("CA_WORKER_STABLE_SECS", 10)?),
+            build_timeout: Duration::from_secs(num("CA_BUILD_TIMEOUT_SECS", 900)?.max(1)),
         })
     }
 }

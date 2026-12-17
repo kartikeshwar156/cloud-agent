@@ -34,9 +34,10 @@ pub struct Job {
 pub async fn enqueue_deploy(db: &PgPool, project: &str, id: &str, req: &DeployRequest) -> Result<Deployment> {
     let mut tx = db.begin().await?;
     cancel_queued_in(&mut tx, project).await?;
-    sqlx::query("INSERT INTO deployments (id, project, status, request) VALUES ($1, $2, $3, $4)")
+    sqlx::query("INSERT INTO deployments (id, project, kind, status, request) VALUES ($1, $2, $3, $4, $5)")
         .bind(id)
         .bind(project)
+        .bind(req.kind.unwrap_or_default().as_str())
         .bind(DeploymentStatus::Queued.as_str())
         .bind(Json(req))
         .execute(&mut *tx)
@@ -141,7 +142,8 @@ pub async fn fail(db: &PgPool, job: &Job, error: &str) -> Result<()> {
 }
 
 /// Puts jobs a crashed process left `running` back in the queue. Their deployments go back to
-/// `queued`; the deploy step is idempotent (it removes a half-created VM before booting).
+/// `queued`; the deploy step is idempotent (it builds again, and removes a half-created VM
+/// before booting; a build still running on the host is joined, not started twice).
 pub async fn recover_interrupted(db: &PgPool) -> Result<u64> {
     let mut tx = db.begin().await?;
     let ids: Vec<(Option<String>,)> = sqlx::query_as(
@@ -153,7 +155,7 @@ pub async fn recover_interrupted(db: &PgPool) -> Result<u64> {
     let ids: Vec<String> = ids.into_iter().filter_map(|(id,)| id).collect();
     sqlx::query(
         "UPDATE deployments SET status = 'queued', updated_at = now()
-         WHERE id = ANY($1) AND status IN ('provisioning', 'booting')",
+         WHERE id = ANY($1) AND status IN ('provisioning', 'building', 'booting')",
     )
     .bind(&ids)
     .execute(&mut *tx)

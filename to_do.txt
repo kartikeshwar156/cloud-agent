@@ -1,0 +1,2 @@
+1) check the 1Tb ssd how the space is getting populated in it
+2) Read how u can save tokens with context window

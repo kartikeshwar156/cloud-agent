@@ -337,6 +337,7 @@ dependencies = [
  "analyzer",
  "anyhow",
  "clap",
+ "proto",
  "reqwest",
  "serde_json",
  "tokio",
@@ -1140,6 +1141,7 @@ version = "0.1.0"
 dependencies = [
  "analyzer",
  "anyhow",
+ "proto",
  "reqwest",
  "serde_json",
  "tokio",

@@ -11,7 +11,7 @@
 use std::collections::HashMap;
 
 use anyhow::Result;
-use proto::DeploymentStatus as S;
+use proto::{error_code, DeploymentStatus as S};
 use serde::Serialize;
 use tokio::task::JoinHandle;
 
@@ -61,7 +61,7 @@ pub async fn run_once(st: &AppState) -> Result<Report> {
                 Some(_) => None,
             };
             if let Some(problem) = problem {
-                if db::transition_deployment(&st.db, &d.id, &[S::Running], S::Failed, Some(&problem)).await? {
+                if db::fail_deployment(&st.db, &d.id, &[S::Running], &problem, error_code::VM_LOST).await? {
                     db::clear_current_if(&st.db, &d.project, &d.id).await?;
                     tracing::warn!(deployment = %d.id, %problem, "deployment lost");
                     report.lost.push(d.id.clone());

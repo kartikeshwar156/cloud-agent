@@ -11,16 +11,54 @@ pub use analyzer::{Manifest, ServiceKind};
 /// host-run services such as the shared Postgres are reachable from inside the VM.
 pub const HOST_GATEWAY_PLACEHOLDER: &str = "__HOST_GATEWAY__";
 
+/// What a VM runs; decides its health check and whether it gets a URL.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkloadKind {
+    /// Listens on a port and gets a URL. Healthy when the port accepts connections.
+    #[default]
+    Web,
+    /// Background process, no port. Healthy when `ca-app` stays up without restarting.
+    Worker,
+}
+
+impl WorkloadKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Web => "web",
+            Self::Worker => "worker",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "web" => Some(Self::Web),
+            "worker" => Some(Self::Worker),
+            _ => None,
+        }
+    }
+}
+
 // ---------------------------------------------------------------- host agent API
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CreateVmRequest {
     /// Lowercase letters, digits and `-`, at most 48 characters.
     pub id: String,
+    #[serde(default)]
+    pub kind: WorkloadKind,
     #[serde(default = "default_vcpus")]
     pub vcpus: u8,
     #[serde(default = "default_mem_mib")]
     pub mem_mib: u32,
+    /// Runtime image to boot, e.g. `python312` for `$CA_IMAGES_DIR/python312.ext4`.
+    /// None: the base rootfs (`CA_BASE_ROOTFS`).
+    #[serde(default)]
+    pub image: Option<String>,
+    /// A successful build (its id from `POST /builds`) to boot instead of an image. The app and
+    /// its dependencies are already in it, so `app_dir` is not copied again.
+    #[serde(default)]
+    pub artifact: Option<String>,
     /// Directory on the host whose contents are copied to `/app` inside the VM.
     #[serde(default)]
     pub app_dir: Option<String>,
@@ -40,9 +78,71 @@ fn default_mem_mib() -> u32 {
     512
 }
 
+/// `POST /builds`: boot a throwaway VM from a runtime image with the app in `/app`, run the
+/// build command (installs dependencies), and keep its disk as the artifact for a deploy.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BuildRequest {
+    /// Same rules as a VM id. A deploy boots the artifact with `CreateVmRequest.artifact = id`.
+    pub id: String,
+    #[serde(default)]
+    pub image: Option<String>,
+    pub app_dir: String,
+    /// Run with bash in `/app`, e.g. `pip install -r requirements.txt`.
+    pub command: String,
+    #[serde(default = "default_build_vcpus")]
+    pub vcpus: u8,
+    #[serde(default = "default_build_mem_mib")]
+    pub mem_mib: u32,
+    #[serde(default = "default_build_timeout_secs")]
+    pub timeout_secs: u64,
+}
+
+fn default_build_vcpus() -> u8 {
+    2
+}
+
+fn default_build_mem_mib() -> u32 {
+    2048
+}
+
+fn default_build_timeout_secs() -> u64 {
+    900
+}
+
+/// The outcome of a build. A failing build command is `ok: false` with the log, not an HTTP
+/// error; HTTP errors mean the build could not be run at all.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BuildResult {
+    pub id: String,
+    pub ok: bool,
+    /// Exit code of the build command; None if it never reported one (timeout, VM crash).
+    pub exit_code: Option<i32>,
+    pub duration_ms: u64,
+    /// Output of the build command (last 1000 lines), or the VM console if it never ran.
+    pub log: Vec<String>,
+    /// Why the build failed, in one line.
+    pub error: Option<String>,
+}
+
+/// `GET /vms/{id}/ready`: one health probe, checked from the host.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReadyResponse {
+    pub id: String,
+    /// Web: the app port accepts TCP connections from the host.
+    /// Worker: the guest agent reports `ca-app` active.
+    pub ready: bool,
+    /// The Firecracker process is gone; the VM will never become ready.
+    pub exited: bool,
+    /// How often systemd restarted the app (from the guest agent, when it answers).
+    pub app_restarts: Option<u32>,
+    pub detail: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VmInfo {
     pub id: String,
+    #[serde(default)]
+    pub kind: WorkloadKind,
     pub index: u8,
     pub tap: String,
     pub host_ip: String,
@@ -77,8 +177,14 @@ pub struct CreateProjectRequest {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct DeployRequest {
+    /// `web` (default) or `worker` (no port, no URL).
+    #[serde(default)]
+    pub kind: Option<WorkloadKind>,
     #[serde(default)]
     pub start_command: Option<String>,
+    /// Overrides the detected build command; `""` skips the build.
+    #[serde(default)]
+    pub build_command: Option<String>,
     #[serde(default)]
     pub port: Option<u16>,
     #[serde(default)]
@@ -96,7 +202,9 @@ pub struct ServiceStatus {
 }
 
 /// Lifecycle of one deploy attempt.
-/// `queued -> provisioning -> booting -> running`, or `failed` at any step.
+/// `queued -> provisioning -> building -> booting -> running`, or `failed` at any step.
+/// `building` is skipped when the app has nothing to install. `booting` lasts until the health
+/// check passes.
 /// A running deployment becomes `stopped` when it is stopped or replaced by a newer one;
 /// a queued one becomes `cancelled` when a newer deploy or a stop comes first.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -104,6 +212,7 @@ pub struct ServiceStatus {
 pub enum DeploymentStatus {
     Queued,
     Provisioning,
+    Building,
     Booting,
     Running,
     Failed,
@@ -116,6 +225,7 @@ impl DeploymentStatus {
         match self {
             Self::Queued => "queued",
             Self::Provisioning => "provisioning",
+            Self::Building => "building",
             Self::Booting => "booting",
             Self::Running => "running",
             Self::Failed => "failed",
@@ -128,6 +238,7 @@ impl DeploymentStatus {
         Some(match s {
             "queued" => Self::Queued,
             "provisioning" => Self::Provisioning,
+            "building" => Self::Building,
             "booting" => Self::Booting,
             "running" => Self::Running,
             "failed" => Self::Failed,
@@ -139,8 +250,26 @@ impl DeploymentStatus {
 
     /// No further transitions happen on their own (a running app stays running).
     pub fn is_settled(self) -> bool {
-        !matches!(self, Self::Queued | Self::Provisioning | Self::Booting)
+        !self.in_progress()
     }
+
+    /// A worker is (or will be) moving it forward.
+    pub fn in_progress(self) -> bool {
+        matches!(self, Self::Queued | Self::Provisioning | Self::Building | Self::Booting)
+    }
+
+    /// All statuses a deploy job moves through before it settles.
+    pub const IN_PROGRESS: [Self; 4] = [Self::Queued, Self::Provisioning, Self::Building, Self::Booting];
+}
+
+/// What the build step of a deployment did.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BuildSummary {
+    pub image: Option<String>,
+    pub command: String,
+    pub ok: bool,
+    pub exit_code: Option<i32>,
+    pub duration_ms: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -148,9 +277,14 @@ pub struct Deployment {
     /// Also the VM id on the host, e.g. `hello-1765720000123`.
     pub id: String,
     pub project: String,
+    pub kind: WorkloadKind,
     pub status: DeploymentStatus,
     /// Why it failed, when `status` is `failed`.
     pub error: Option<String>,
+    /// Machine-readable reason, e.g. `build_failed`, `health_check_failed` (see `ErrorCode`).
+    pub error_code: Option<String>,
+    /// Set when the deployment ran a build step.
+    pub build: Option<BuildSummary>,
     pub host: Option<String>,
     pub vm: Option<VmInfo>,
     pub internal_url: Option<String>,
@@ -167,4 +301,75 @@ pub struct Project {
     pub manifest: Manifest,
     /// The deployment currently serving the app, if any.
     pub deployment: Option<Deployment>,
+}
+
+/// Which log of a deployment to read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LogKind {
+    /// The VM console: kernel, systemd and the app's output. Live while the VM exists.
+    #[default]
+    Runtime,
+    /// Output of the build command.
+    Build,
+    /// What the deploy pipeline did, step by step.
+    Deploy,
+}
+
+impl LogKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Runtime => "runtime",
+            Self::Build => "build",
+            Self::Deploy => "deploy",
+        }
+    }
+}
+
+/// `GET /projects/{name}/logs?kind=runtime|build|deploy[&deployment=ID]`
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DeploymentLogs {
+    /// The deployment the lines belong to.
+    pub id: String,
+    pub kind: LogKind,
+    /// `live` (read from the VM now) or `stored` (kept by the control plane).
+    pub source: String,
+    pub lines: Vec<String>,
+}
+
+/// Body of every error response of the control plane.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ErrorBody {
+    pub error: String,
+    /// Stable machine-readable code (see `ErrorCode`).
+    pub code: String,
+    /// What to do about it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hint: Option<String>,
+}
+
+/// Error codes of the control plane, for API errors and for failed deployments.
+pub mod error_code {
+    // The caller must supply something (CLI exit code 2).
+    pub const INVALID_REQUEST: &str = "invalid_request";
+    pub const NO_START_COMMAND: &str = "no_start_command";
+    // Not found / conflicts.
+    pub const NOT_FOUND: &str = "not_found";
+    pub const CONFLICT: &str = "conflict";
+    pub const UNAUTHORIZED: &str = "unauthorized";
+    // Failed deployments.
+    pub const BUILD_FAILED: &str = "build_failed";
+    pub const BOOT_FAILED: &str = "boot_failed";
+    pub const HEALTH_CHECK_FAILED: &str = "health_check_failed";
+    pub const NO_CAPACITY: &str = "no_capacity";
+    /// The runtime image the app needs is not installed on the host (an operator fix).
+    pub const IMAGE_MISSING: &str = "image_missing";
+    pub const VM_LOST: &str = "vm_lost";
+    pub const DEPLOY_FAILED: &str = "deploy_failed";
+    pub const INTERNAL: &str = "internal";
+
+    /// Codes that mean "the request needs more input", as opposed to "it failed".
+    pub fn needs_input(code: &str) -> bool {
+        matches!(code, INVALID_REQUEST | NO_START_COMMAND)
+    }
 }

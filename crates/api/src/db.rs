@@ -3,7 +3,10 @@
 use std::collections::HashMap;
 
 use anyhow::{Context, Result};
-use proto::{DeployRequest, Deployment, DeploymentStatus, Manifest, Project, ServiceStatus, VmInfo};
+use proto::{
+    BuildSummary, DeployRequest, Deployment, DeploymentStatus, LogKind, Manifest, Project, ServiceStatus, VmInfo,
+    WorkloadKind,
+};
 use sqlx::postgres::PgPoolOptions;
 use sqlx::types::Json;
 use sqlx::{FromRow, PgPool};
@@ -31,14 +34,15 @@ struct ProjectRow {
     current_deployment: Option<String>,
 }
 
-const DEPLOYMENT_COLUMNS: &str = "id, project, status, request, host, vm, internal_url, public_url, \
-     services, error, extract(epoch from created_at)::bigint AS created_at_unix, \
+const DEPLOYMENT_COLUMNS: &str = "id, project, kind, status, request, host, vm, internal_url, public_url, \
+     services, error, error_code, build, extract(epoch from created_at)::bigint AS created_at_unix, \
      extract(epoch from updated_at)::bigint AS updated_at_unix";
 
 #[derive(FromRow)]
 pub struct DeploymentRow {
     pub id: String,
     pub project: String,
+    pub kind: String,
     pub status: String,
     pub request: Json<DeployRequest>,
     pub host: Option<String>,
@@ -47,6 +51,8 @@ pub struct DeploymentRow {
     pub public_url: Option<String>,
     pub services: Json<Vec<ServiceStatus>>,
     pub error: Option<String>,
+    pub error_code: Option<String>,
+    pub build: Option<Json<BuildSummary>>,
     pub created_at_unix: i64,
     pub updated_at_unix: i64,
 }
@@ -62,8 +68,11 @@ impl DeploymentRow {
         Deployment {
             id: self.id,
             project: self.project,
+            kind: WorkloadKind::parse(&self.kind).unwrap_or_default(),
             status,
             error: self.error,
+            error_code: self.error_code,
+            build: self.build.map(|b| b.0),
             host: self.host,
             vm: self.vm.map(|v| v.0),
             internal_url: self.internal_url,
@@ -287,20 +296,51 @@ pub async fn transition_deployment(
     id: &str,
     from: &[DeploymentStatus],
     to: DeploymentStatus,
-    error: Option<&str>,
+) -> Result<bool> {
+    fail_or_transition(db, id, from, to, None).await
+}
+
+/// Moves `from` -> `failed` with the error and its code (`proto::error_code`).
+pub async fn fail_deployment(
+    db: &PgPool,
+    id: &str,
+    from: &[DeploymentStatus],
+    error: &str,
+    code: &str,
+) -> Result<bool> {
+    fail_or_transition(db, id, from, DeploymentStatus::Failed, Some((error, code))).await
+}
+
+async fn fail_or_transition(
+    db: &PgPool,
+    id: &str,
+    from: &[DeploymentStatus],
+    to: DeploymentStatus,
+    error: Option<(&str, &str)>,
 ) -> Result<bool> {
     let from: Vec<&str> = from.iter().map(|s| s.as_str()).collect();
     let done = sqlx::query(
-        "UPDATE deployments SET status = $3, error = COALESCE($4, error), updated_at = now()
+        "UPDATE deployments SET status = $3, error = COALESCE($4, error),
+                error_code = COALESCE($5, error_code), updated_at = now()
          WHERE id = $1 AND status = ANY($2)",
     )
     .bind(id)
     .bind(&from)
     .bind(to.as_str())
-    .bind(error)
+    .bind(error.map(|e| e.0))
+    .bind(error.map(|e| e.1))
     .execute(db)
     .await?;
     Ok(done.rows_affected() == 1)
+}
+
+pub async fn set_deployment_build(db: &PgPool, id: &str, build: &BuildSummary) -> Result<()> {
+    sqlx::query("UPDATE deployments SET build = $2, updated_at = now() WHERE id = $1")
+        .bind(id)
+        .bind(Json(build))
+        .execute(db)
+        .await?;
+    Ok(())
 }
 
 pub async fn set_deployment_services(db: &PgPool, id: &str, services: &[ServiceStatus]) -> Result<()> {
@@ -325,7 +365,7 @@ pub async fn set_deployment_vm(
     db: &PgPool,
     id: &str,
     vm: &VmInfo,
-    internal_url: &str,
+    internal_url: Option<&str>,
     public_url: Option<&str>,
 ) -> Result<()> {
     sqlx::query(
@@ -339,6 +379,75 @@ pub async fn set_deployment_vm(
     .execute(db)
     .await?;
     Ok(())
+}
+
+// ---------------------------------------------------------------- logs
+
+pub async fn append_logs(db: &PgPool, deployment: &str, kind: LogKind, lines: &[String]) -> Result<()> {
+    if lines.is_empty() {
+        return Ok(());
+    }
+    sqlx::query(
+        "INSERT INTO deployment_logs (deployment, kind, line)
+         SELECT $1, $2, line FROM unnest($3::text[]) WITH ORDINALITY AS t(line, n) ORDER BY n",
+    )
+    .bind(deployment)
+    .bind(kind.as_str())
+    .bind(lines)
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
+/// One pipeline event (`kind = deploy`). Never fails the deploy: it is only a log.
+pub async fn event(db: &PgPool, deployment: &str, line: impl Into<String>) {
+    let line = line.into();
+    tracing::info!(deployment, "{line}");
+    if let Err(e) = append_logs(db, deployment, LogKind::Deploy, &[line]).await {
+        tracing::warn!(deployment, error = %format!("{e:#}"), "could not store deploy event");
+    }
+}
+
+/// The last `limit` stored lines of one kind, oldest first.
+pub async fn read_logs(db: &PgPool, deployment: &str, kind: LogKind, limit: i64) -> Result<Vec<String>> {
+    let rows: Vec<(String,)> = sqlx::query_as(
+        "SELECT line FROM (
+             SELECT id, line FROM deployment_logs WHERE deployment = $1 AND kind = $2
+             ORDER BY id DESC LIMIT $3) t
+         ORDER BY id",
+    )
+    .bind(deployment)
+    .bind(kind.as_str())
+    .bind(limit)
+    .fetch_all(db)
+    .await?;
+    Ok(rows.into_iter().map(|(l,)| l).collect())
+}
+
+/// Newest deployment of a project that has stored logs of this kind.
+pub async fn latest_with_logs(db: &PgPool, project: &str, kind: LogKind) -> Result<Option<String>> {
+    let row: Option<(String,)> = sqlx::query_as(
+        "SELECT d.id FROM deployments d
+         WHERE d.project = $1
+           AND EXISTS (SELECT 1 FROM deployment_logs l WHERE l.deployment = d.id AND l.kind = $2)
+         ORDER BY d.created_at DESC, d.id DESC LIMIT 1",
+    )
+    .bind(project)
+    .bind(kind.as_str())
+    .fetch_optional(db)
+    .await?;
+    Ok(row.map(|(id,)| id))
+}
+
+/// Newest deployment of a project (any status).
+pub async fn latest_deployment(db: &PgPool, project: &str) -> Result<Option<DeploymentRow>> {
+    Ok(sqlx::query_as(&format!(
+        "SELECT {DEPLOYMENT_COLUMNS} FROM deployments WHERE project = $1
+         ORDER BY created_at DESC, id DESC LIMIT 1"
+    ))
+    .bind(project)
+    .fetch_optional(db)
+    .await?)
 }
 
 // ---------------------------------------------------------------- services

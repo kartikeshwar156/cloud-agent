@@ -60,7 +60,7 @@ async fn main() -> Result<()> {
                     "protocolVersion": params["protocolVersion"].as_str().unwrap_or(DEFAULT_PROTOCOL),
                     "capabilities": { "tools": {} },
                     "serverInfo": { "name": SERVER_NAME, "version": env!("CARGO_PKG_VERSION") },
-                    "instructions": "Deploy web apps: call analyze_project, then create_project, then deploy. Use get_logs to debug, then redeploy."
+                    "instructions": "Deploy apps: call analyze_project, then create_project, then deploy. Dependencies are installed by a build step (build_command, detected from package.json / requirements.txt). A deploy is `running` only once the app answers on its port (workers: once the process stays up). On failure, read `error_code`: build_failed -> get_logs kind=build; health_check_failed -> get_logs kind=runtime; no_start_command -> pass start_command. Fix and redeploy; the previous deployment keeps serving until a new one is healthy."
                 }),
             ),
             "ping" => rpc_result(id, json!({})),
@@ -114,19 +114,33 @@ fn tools() -> Value {
         },
         {
             "name": "deploy",
-            "description": "Provision the services the project needs and boot it in a fresh microVM, replacing the previous deployment. Waits (up to 5 minutes) and returns the deployment with status `running` or `failed` (with `error`). On failure, call get_logs.",
+            "description": "Provision the services the project needs, install its dependencies in a build VM, boot it in a fresh microVM and wait for its health check; then it replaces the previous deployment (which keeps serving if this one fails). Waits up to 10 minutes and returns the deployment: status `running`, or `failed` with `error` and `error_code` (build_failed, health_check_failed, boot_failed, image_missing, no_start_command, ...).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "name": { "type": "string" },
+                    "kind": { "type": "string", "enum": ["web", "worker"], "description": "web (default): listens on a port. worker: background process, no port" },
                     "start_command": { "type": "string", "description": "override the detected start command" },
-                    "port": { "type": "integer", "description": "override the detected port" }
+                    "build_command": { "type": "string", "description": "override the detected build command, e.g. \"npm ci && npm run build\"; \"\" skips the build" },
+                    "port": { "type": "integer", "description": "override the detected port (web only)" }
                 },
                 "required": ["name"]
             }
         },
         { "name": "get_status", "description": "Project manifest and current deployment.", "inputSchema": name_only.clone() },
-        { "name": "get_logs", "description": "Last 200 lines of the VM console (boot + app output).", "inputSchema": name_only.clone() },
+        {
+            "name": "get_logs",
+            "description": "Logs of a deployment. kind=runtime (default): the VM console (boot + app output), live while the VM exists. kind=build: output of the build command (pip/npm errors). kind=deploy: what the pipeline did, step by step.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string" },
+                    "kind": { "type": "string", "enum": ["runtime", "build", "deploy"] },
+                    "deployment": { "type": "string", "description": "a deployment id (default: the newest that has this kind of log)" }
+                },
+                "required": ["name"]
+            }
+        },
         { "name": "stop", "description": "Stop the project's running deployment.", "inputSchema": name_only.clone() },
         {
             "name": "list_deployments",
@@ -166,8 +180,10 @@ async fn call_tool(ctx: &Ctx, name: &str, args: &Value) -> Result<String> {
         }
         "deploy" => {
             let mut body = json!({});
-            if let Some(cmd) = args["start_command"].as_str() {
-                body["start_command"] = json!(cmd);
+            for key in ["kind", "start_command", "build_command"] {
+                if let Some(v) = args[key].as_str() {
+                    body[key] = json!(v);
+                }
             }
             if let Some(port) = args["port"].as_u64() {
                 body["port"] = json!(port);
@@ -176,18 +192,30 @@ async fn call_tool(ctx: &Ctx, name: &str, args: &Value) -> Result<String> {
             let queued = api(ctx, reqwest::Method::POST, &format!("/projects/{name}/deploy"), Some(body)).await?;
             let id = serde_json::from_str::<Value>(&queued)?["id"].as_str().unwrap_or_default().to_string();
             let path = format!("/projects/{name}/deployments/{id}");
-            for _ in 0..300 {
+            for _ in 0..600 {
                 let text = api(ctx, reqwest::Method::GET, &path, None).await?;
-                let status = serde_json::from_str::<Value>(&text)?["status"].as_str().unwrap_or_default().to_string();
-                if !matches!(status.as_str(), "queued" | "provisioning" | "booting") {
+                let d: Value = serde_json::from_str(&text)?;
+                let status = d["status"].as_str().unwrap_or_default();
+                if proto::DeploymentStatus::parse(status).is_some_and(|s| s.in_progress()) {
+                    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                    continue;
+                }
+                if status == "running" {
                     return Ok(text);
                 }
-                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                // Failed: an error result, so the agent reacts to it.
+                anyhow::bail!("deployment {id} {status}:\n{text}");
             }
-            Ok(format!("deployment {id} is still in progress after 5 minutes; check it with list_deployments"))
+            Ok(format!("deployment {id} is still in progress after 10 minutes; check it with list_deployments"))
         }
         "get_status" => api(ctx, reqwest::Method::GET, &format!("/projects/{}", arg("name")?), None).await,
-        "get_logs" => api(ctx, reqwest::Method::GET, &format!("/projects/{}/logs", arg("name")?), None).await,
+        "get_logs" => {
+            let mut path = format!("/projects/{}/logs?kind={}", arg("name")?, args["kind"].as_str().unwrap_or("runtime"));
+            if let Some(d) = args["deployment"].as_str() {
+                path.push_str(&format!("&deployment={d}"));
+            }
+            api(ctx, reqwest::Method::GET, &path, None).await
+        }
         "stop" => {
             let path = format!("/projects/{}/deploy", arg("name")?);
             api(ctx, reqwest::Method::DELETE, &path, None).await?;

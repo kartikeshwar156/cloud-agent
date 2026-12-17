@@ -7,15 +7,17 @@
 //!   GET    /projects/{name}
 //!   DELETE /projects/{name}
 //!   POST   /projects/{name}/analyze
-//!   POST   /projects/{name}/deploy           {start_command?, port?, vcpus?, mem_mib?}
+//!   POST   /projects/{name}/deploy           {kind?, start_command?, build_command?, port?,
+//!                                             vcpus?, mem_mib?}
 //!                                            -> 202 + queued deployment; a worker runs it
 //!   DELETE /projects/{name}/deploy           stop (and cancel queued deploys)
 //!   GET    /projects/{name}/deployments      history, newest first (?limit=20)
 //!   GET    /projects/{name}/deployments/{id}
-//!   GET    /projects/{name}/logs
+//!   GET    /projects/{name}/logs             ?kind=runtime|build|deploy&deployment=ID&lines=N
 //!   POST   /admin/reconcile                  compare DB with host agents now
 //!
 //! State lives in Postgres (`CA_DATABASE_URL`); migrations in `migrations/` run on start.
+//! Errors are `{"error", "code", "hint"}` (`proto::ErrorBody`, codes in `proto::error_code`).
 
 mod auth;
 pub mod config;

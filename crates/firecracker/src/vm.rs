@@ -57,6 +57,12 @@ impl RunningVm {
         matches!(self.child.try_wait(), Ok(Some(_)))
     }
 
+    /// Waits for the Firecracker process to exit, which it does when the guest reboots
+    /// (`reboot=k` in the boot args). Returns false if it is still running after `timeout`.
+    pub async fn wait_exit(&mut self, timeout: Duration) -> bool {
+        tokio::time::timeout(timeout, self.child.wait()).await.is_ok()
+    }
+
     pub async fn pause(&self) -> Result<()> {
         self.client
             .patch("/vm", &VmState { state: VmStateKind::Paused })

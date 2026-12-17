@@ -6,8 +6,11 @@
 //!   POST   /vms                 CreateVmRequest -> VmInfo
 //!   GET    /vms/{id}
 //!   GET    /vms/{id}/logs       last 200 lines of the guest serial console
+//!   GET    /vms/{id}/ready      one health probe (port open / app active), from the host
 //!   POST   /vms/{id}/pause | /resume | /snapshot
 //!   DELETE /vms/{id}
+//!   POST   /builds              BuildRequest -> BuildResult (runs a build VM, waits for it)
+//!   DELETE /builds/{id}         delete an unused build artifact
 
 mod config;
 mod error;
@@ -27,9 +30,12 @@ async fn main() -> Result<()> {
     tracing::info!(?cfg, "starting host agent");
 
     tokio::fs::create_dir_all(&cfg.work_dir).await?;
+    tokio::fs::create_dir_all(&cfg.artifacts_dir).await?;
     network::setup_host_networking(&cfg.protected_ports).await?;
 
     let state = state::AppState::new(cfg.clone());
+    state.clean_leftovers().await;
+    tracing::info!(images = ?state.images(), dir = %cfg.images_dir.display(), "runtime images");
     let app = routes::router(state.clone());
 
     let listener = tokio::net::TcpListener::bind(&cfg.listen).await?;
