@@ -1,11 +1,11 @@
 {
-  "0": "analyzer/src/lib.rs",
+  "0": "fixtures.rs",
   "1": "firecracker/src/vm.rs",
   "2": "db.rs",
   "3": "result",
   "4": "state.rs",
   "5": "api/src/routes.rs",
-  "6": "Scheduler",
+  "6": "analyzer/src/lib.rs",
   "7": "builder/src/lib.rs",
   "8": "mcp/src/main.rs",
   "9": "cli/src/main.rs",
@@ -29,7 +29,7 @@
   "27": "manage.py",
   "28": "guest/src/main.rs",
   "29": "mcp/src/main.rs",
-  "30": ".boot_vm",
+  "30": "AppState",
   "31": "secrets.rs",
   "32": "hostagent.rs",
   "33": "build-runtime.sh",
@@ -44,5 +44,13 @@
   "42": "LogKind",
   "43": "ca-postgres.sh",
   "44": "ca-valkey.sh",
-  "45": "ReserveError"
+  "45": "ReserveError",
+  "46": "services/src/lib.rs",
+  "47": "analyze",
+  "48": "DeploymentRow",
+  "49": "VmInfo",
+  "50": "Client",
+  "51": "Runtime",
+  "52": "run",
+  "53": "ReadyMode"
 }

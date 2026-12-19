@@ -571,9 +571,15 @@
     "semantic_hash": ""
   },
   "phase_Tests/Phase_2_Databases.md": {
-    "mtime": 1797674129.2426915,
-    "seen": 1797674140.9706914,
-    "ast_hash": "46b5832466f54389827d89dfc9940e27",
+    "mtime": 1797674368.3666615,
+    "seen": 1797674523.71985,
+    "ast_hash": "835da4fe5580eb3ecbd092d08889138e",
+    "semantic_hash": ""
+  },
+  "crates/api/migrations/0003_database_vms.sql": {
+    "mtime": 1797549236.882613,
+    "seen": 1797674523.7197635,
+    "ast_hash": "b5848d98c95a7908cd205b4d638c24ee",
     "semantic_hash": ""
   },
   "crates/analyzer/tests/fixtures/node-express-mongo/package-lock.json": {
