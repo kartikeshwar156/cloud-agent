@@ -41,7 +41,7 @@ Databases
 - Only the project's own app VMs can reach its database (one firewall link per port).
 - Passwords are random per project and stored encrypted; the API shows them masked.
 - `ca services` to list, add, inspect, read the console of, resize, and remove databases.
-- Reconcile creates a missing database VM again on its volume and IP.
+- Reconcile creates a missing database VM again on its volume and IP (not one that is being deleted).
 - Optional: the Phase 1 shared Postgres server (CA_SERVICES_MODE=shared).
 
 Backups
@@ -439,7 +439,7 @@ Changes to earlier behaviour
 - Right after a deploy, commands like `ca delete` wait until the old VM is removed instead of
   failing with "a deploy is in progress".
 
-- 75 automated tests (25 control-plane).
+- 77 automated tests (27 control-plane).
 
 
 ------------------------------------------------------------------

@@ -66,7 +66,7 @@ CA_TEST_DATABASE_URL=$CA_DATABASE_URL cargo test --workspace
 cargo clippy --workspace --all-targets
 ```
 
-- [x] Every `test result:` line says `ok`; nothing prints `SKIPPED`. (75 tests; 18 are new.)
+- [x] Every `test result:` line says `ok`; nothing prints `SKIPPED`. (77 tests; 20 are new.)
 - [x] Clippy prints no warnings for our code (the `rust-version` manifest warning is old and harmless).
 
 ---
@@ -557,6 +557,13 @@ Found and fixed there:
   have filled the volume. Both are off.
 - A command right after `ca deploy` (like `ca volume … add`) was refused with `a deploy is in
   progress` while the old VM was still being removed. It now waits for that.
+
+Found in check 14 on the real setup, and fixed:
+
+- `ca delete docs --delete-data --confirm` failed with `volume docs-ferretdb is attached to VM
+  docs-ferretdb`: the 30-second check ran while the database VM was being removed, took it for lost
+  and created it again. A database that is being deleted is now marked as such first, and the check
+  leaves it alone. If a delete fails halfway, run it again.
 
 ---
 

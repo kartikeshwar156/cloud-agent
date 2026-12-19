@@ -616,6 +616,24 @@ pub async fn set_service_status(db: &PgPool, project: &str, kind: ServiceKind, r
     Ok(())
 }
 
+/// `service_instances.status` from the start of a removal until the row is gone. A deploy (or
+/// adding the service) that wants it back records a new status.
+pub const SERVICE_REMOVING: &str = "removing";
+
+/// To be called before the service's VM is deleted: reconcile then does not take it for lost.
+pub async fn mark_service_removing(db: &PgPool, project: &str, kind: &str) -> Result<()> {
+    sqlx::query(
+        "UPDATE service_instances SET status = $3, detail = 'being deleted; if this stays, run the delete again',
+         updated_at = now() WHERE project = $1 AND kind = $2",
+    )
+    .bind(project)
+    .bind(kind)
+    .bind(SERVICE_REMOVING)
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
 /// Marks a service as wanted even though the analyzer did not detect it.
 pub async fn request_service(db: &PgPool, project: &str, kind: ServiceKind) -> Result<()> {
     sqlx::query(

@@ -57,6 +57,11 @@ struct Fake {
     services_never_ready: bool,
     /// Every app VM reports that its app ran out of memory.
     out_of_memory: bool,
+    /// When set, DELETE /vms/{id} of a database VM answers only after this is notified; the VM
+    /// is off the list at once, like on the real host agent while the guest shuts down.
+    hold_vm_delete: Option<Arc<tokio::sync::Notify>>,
+    /// DELETE /volumes/{id} fails.
+    fail_volume_delete: bool,
 }
 
 impl Fake {
@@ -276,10 +281,15 @@ async fn spawn_fake_hostagent() -> (String, FakeState) {
                 f.lock().unwrap().vms.get(&id).cloned().map(Json).ok_or(StatusCode::NOT_FOUND)
             })
             .delete(|State(f): State<FakeState>, Path(id): Path<String>| async move {
-                match f.lock().unwrap().vms.remove(&id) {
-                    Some(_) => StatusCode::NO_CONTENT,
-                    None => StatusCode::NOT_FOUND,
+                let (vm, hold) = {
+                    let mut f = f.lock().unwrap();
+                    (f.vms.remove(&id), f.hold_vm_delete.clone())
+                };
+                let Some(vm) = vm else { return StatusCode::NOT_FOUND };
+                if let Some(hold) = hold.filter(|_| vm.durable) {
+                    hold.notified().await;
                 }
+                StatusCode::NO_CONTENT
             }),
         )
         .route(
@@ -376,6 +386,9 @@ async fn spawn_fake_hostagent() -> (String, FakeState) {
             })
             .delete(|State(f): State<FakeState>, Path(id): Path<String>| async move {
                 let mut f = f.lock().unwrap();
+                if f.fail_volume_delete {
+                    return StatusCode::INTERNAL_SERVER_ERROR;
+                }
                 if f.holder(&id).is_some() {
                     return StatusCode::CONFLICT;
                 }
@@ -1137,6 +1150,74 @@ async fn reconcile_recreates_a_missing_database_vm_on_its_volume_and_ip() {
     assert_eq!(f.vms["shop-postgres"].guest_ip, before.guest_ip, "same IP, so running apps keep working");
     assert_eq!(again.volumes[0].volume, "shop-postgres", "the same volume: the data is still there");
     assert_eq!(f.volumes.len(), 1);
+}
+
+#[tokio::test]
+async fn reconcile_leaves_a_database_alone_while_it_is_being_deleted() {
+    let Some(h) = harness_vm(1).await else { return };
+    for (project, query, volumes_left) in [("shop", "?delete_data=true", 0), ("kept", "", 1)] {
+        h.create(project, "python-fastapi-postgres").await;
+        let id = h.deploy(project).await;
+        assert_eq!(h.wait_settled(project, &id).await["status"], "running");
+        let vm = format!("{project}-postgres");
+
+        // Reconcile runs while the database VM is shutting down.
+        let hold = Arc::new(tokio::sync::Notify::new());
+        h.fake.lock().unwrap().hold_vm_delete = Some(hold.clone());
+        let path = format!("/projects/{project}{query}");
+        let during = async {
+            for _ in 0..100 {
+                if !h.fake.lock().unwrap().vms.contains_key(&vm) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            let (_, r) = h.post("/admin/reconcile", json!({})).await;
+            hold.notify_one();
+            r
+        };
+        let ((s, e), r) = tokio::join!(h.delete(&path), during);
+        assert_eq!(r["repaired"], json!([]), "{r}");
+        assert_eq!(s, StatusCode::NO_CONTENT, "{e}");
+        let f = h.fake.lock().unwrap();
+        assert_eq!(f.creates_of(&vm), 1, "not created again");
+        assert!(f.vms.is_empty(), "{:?}", f.vms.keys());
+        assert_eq!(f.volumes.len(), volumes_left);
+    }
+}
+
+#[tokio::test]
+async fn a_delete_that_failed_halfway_can_be_finished_or_undone() {
+    let Some(h) = harness_vm(1).await else { return };
+    h.create("shop", "python-fastapi-postgres").await;
+    let id = h.deploy("shop").await;
+    assert_eq!(h.wait_settled("shop", &id).await["status"], "running");
+
+    h.fake.lock().unwrap().fail_volume_delete = true;
+    let (s, _) = h.delete("/projects/shop?delete_data=true").await;
+    assert!(s.is_server_error(), "{s}");
+    let (_, r) = h.post("/admin/reconcile", json!({})).await;
+    assert_eq!(r["repaired"], json!([]), "still being deleted: {r}");
+    let (_, svc) = h.get("/projects/shop/services/postgres").await;
+    assert_eq!(svc["ready"], false, "{svc}");
+    assert!(svc["detail"].as_str().unwrap().contains("being deleted"), "{svc}");
+
+    // A deploy wants the database again: from then on it is looked after as before.
+    h.fake.lock().unwrap().fail_volume_delete = false;
+    let id = h.deploy("shop").await;
+    assert_eq!(h.wait_settled("shop", &id).await["status"], "running");
+    h.fake.lock().unwrap().vms.remove("shop-postgres");
+    let (_, r) = h.post("/admin/reconcile", json!({})).await;
+    assert_eq!(r["repaired"], json!(["shop-postgres"]), "{r}");
+
+    // Or the same delete again finishes it.
+    h.fake.lock().unwrap().fail_volume_delete = true;
+    h.delete("/projects/shop?delete_data=true").await;
+    h.fake.lock().unwrap().fail_volume_delete = false;
+    let (s, e) = h.delete("/projects/shop?delete_data=true").await;
+    assert_eq!(s, StatusCode::NO_CONTENT, "{e}");
+    let f = h.fake.lock().unwrap();
+    assert!(f.vms.is_empty() && f.volumes.is_empty());
 }
 
 #[tokio::test]

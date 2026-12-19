@@ -234,8 +234,13 @@ async fn record(
 
 /// Reconcile: a database VM the host agent no longer has at all (its saved spec was lost) is
 /// created again, on its volume and its old IP. Does not wait for it. Returns whether it acted.
+/// Not while it is being removed: `row` may be older than that, so its status is read again.
 pub async fn repair(st: &AppState, row: &ServiceRow, host: &Host) -> Result<bool> {
     let Some(engine) = row.kind().and_then(services::vm::engine) else { return Ok(false) };
+    match db::get_service(&st.db, &row.project, engine.kind).await? {
+        Some(now) if now.status != db::SERVICE_REMOVING => {}
+        _ => return Ok(false),
+    }
     let (vm, _, created) = ensure_vm(st, &row.project, &engine, host).await?;
     if created {
         tracing::warn!(project = %row.project, vm = %vm.id, ip = %vm.guest_ip, "database VM was missing; created it again on its volume");
@@ -247,6 +252,7 @@ pub async fn repair(st: &AppState, row: &ServiceRow, host: &Host) -> Result<bool
 /// volume and password. Without `delete_data` the next provision finds the data again.
 pub async fn remove(st: &AppState, row: &ServiceRow, delete_data: bool) -> Result<()> {
     if let Some(vm_id) = &row.vm_id {
+        db::mark_service_removing(&st.db, &row.project, &row.kind).await?;
         let agent = deploy::agent_url_for(st, row.host.as_deref()).await;
         hostagent::delete_vm(&st.http, &agent, vm_id).await?;
         if delete_data {

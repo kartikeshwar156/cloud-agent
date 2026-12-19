@@ -337,9 +337,9 @@
     "semantic_hash": ""
   },
   "crates/api/src/db.rs": {
-    "mtime": 1797695583.7393227,
-    "seen": 1797695890.3636415,
-    "ast_hash": "b87ffed6ebfec5967a9c990d73dabf31",
+    "mtime": 1797718428.0590503,
+    "seen": 1797718464.769915,
+    "ast_hash": "bf94f92cd5b27f14244fe11f486ebea9",
     "semantic_hash": ""
   },
   "crates/api/src/deploy.rs": {
@@ -373,9 +373,9 @@
     "semantic_hash": ""
   },
   "crates/api/tests/control_plane.rs": {
-    "mtime": 1797695825.7365532,
-    "seen": 1797695890.3638644,
-    "ast_hash": "7e8cc1c41349c26c9e69e9ecebb18f7c",
+    "mtime": 1797718395.1211832,
+    "seen": 1797718464.7702034,
+    "ast_hash": "1d50418644e54a1a9e9786e5fd41d760",
     "semantic_hash": ""
   },
   ".claude/CLAUDE.md": {
@@ -481,9 +481,9 @@
     "semantic_hash": ""
   },
   "Notes/Phase_Based_Plan.md": {
-    "mtime": 1797695889.0005417,
-    "seen": 1797695890.365385,
-    "ast_hash": "c869c86819a93ee30fc6af30ce9438b1",
+    "mtime": 1797696178.7811775,
+    "seen": 1797718353.8055801,
+    "ast_hash": "808da209199065112646545fa2b9c5fb",
     "semantic_hash": ""
   },
   "examples/python-fastapi-postgres/requirements.txt": {
@@ -499,9 +499,9 @@
     "semantic_hash": ""
   },
   "feature.md": {
-    "mtime": 1797695888.9994276,
-    "seen": 1797695890.36567,
-    "ast_hash": "ebea1fa311045d66c76c48d4a167f7d9",
+    "mtime": 1797718463.6800938,
+    "seen": 1797718464.7722137,
+    "ast_hash": "db8b2cb8efcb75aa3c9de53362294863",
     "semantic_hash": ""
   },
   "to_do.txt": {
@@ -529,9 +529,9 @@
     "semantic_hash": ""
   },
   "crates/api/src/dbvm.rs": {
-    "mtime": 1797675259.9828656,
-    "seen": 1797677031.8861737,
-    "ast_hash": "918f72477a59d5c545fd0a0a1a0c4df6",
+    "mtime": 1797718428.061607,
+    "seen": 1797718464.7699168,
+    "ast_hash": "79d99bb3b0b597b33d4f5face6c3f87b",
     "semantic_hash": ""
   },
   "crates/api/src/secrets.rs": {
@@ -649,9 +649,9 @@
     "semantic_hash": ""
   },
   "phase_Tests/Phase_2_Round_2.md": {
-    "mtime": 1797695888.9988708,
-    "seen": 1797695890.3657658,
-    "ast_hash": "b6ca4a683ae9778385658edee08613d6",
+    "mtime": 1797718463.679679,
+    "seen": 1797718464.7723095,
+    "ast_hash": "0ab8b3187992ddb81be955d31e1389d8",
     "semantic_hash": ""
   },
   "examples/python-memory/app.py": {
