@@ -1,7 +1,9 @@
 use std::time::Duration;
 
-use anyhow::{Context, Result};
-use services::ServicesConfig;
+use anyhow::{bail, Context, Result};
+use services::{ServicesConfig, ServicesMode};
+
+use crate::secrets::SecretKey;
 
 #[derive(Clone)]
 pub struct Config {
@@ -25,6 +27,12 @@ pub struct Config {
     pub worker_stable: Duration,
     /// Longest a build may run. Env `CA_BUILD_TIMEOUT_SECS` (900).
     pub build_timeout: Duration,
+    /// How long a database VM has to become ready (its first boot creates the database).
+    /// Env `CA_SERVICE_TIMEOUT_SECS` (120).
+    pub service_timeout: Duration,
+    /// Encrypts stored secrets (database passwords). Env `CA_SECRET_KEY` (64 hex chars), else
+    /// the file `CA_SECRET_KEY_FILE` (default `~/.config/cloud-agent/secret.key`, created once).
+    pub secret_key: SecretKey,
 }
 
 impl Config {
@@ -43,6 +51,13 @@ impl Config {
             apps_domain: var("CA_APPS_DOMAIN"),
             api_token: var("CA_API_TOKEN"),
             services: ServicesConfig {
+                mode: match var("CA_SERVICES_MODE") {
+                    None => ServicesMode::Vm,
+                    Some(m) => match ServicesMode::parse(&m) {
+                        Some(mode) => mode,
+                        None => bail!("CA_SERVICES_MODE must be vm or shared, not {m:?}"),
+                    },
+                },
                 postgres_admin_url: var("CA_POSTGRES_ADMIN_URL"),
                 postgres_port: var("CA_POSTGRES_PORT")
                     .and_then(|p| p.parse().ok())
@@ -53,6 +68,13 @@ impl Config {
             health_timeout: Duration::from_secs(num("CA_HEALTH_TIMEOUT_SECS", 90)?.max(1)),
             worker_stable: Duration::from_secs(num("CA_WORKER_STABLE_SECS", 10)?),
             build_timeout: Duration::from_secs(num("CA_BUILD_TIMEOUT_SECS", 900)?.max(1)),
+            service_timeout: Duration::from_secs(num("CA_SERVICE_TIMEOUT_SECS", 120)?.max(1)),
+            secret_key: match var("CA_SECRET_KEY") {
+                Some(hex) => SecretKey::from_hex(&hex).context("CA_SECRET_KEY")?,
+                None => SecretKey::load_or_create(
+                    &var("CA_SECRET_KEY_FILE").map(Into::into).unwrap_or_else(SecretKey::default_path),
+                )?,
+            },
         })
     }
 }

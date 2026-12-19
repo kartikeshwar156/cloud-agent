@@ -10,7 +10,7 @@ app.get("/", async (_req, res) => {
 });
 
 async function checkDatabase() {
-  if (!process.env.DATABASE_URL) return "not configured (set CA_POSTGRES_ADMIN_URL on the control plane)";
+  if (!process.env.DATABASE_URL) return "not configured (DATABASE_URL is not set)";
   const client = new Client({ connectionString: process.env.DATABASE_URL, connectionTimeoutMillis: 3000 });
   try {
     await client.connect();

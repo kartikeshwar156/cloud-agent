@@ -6,15 +6,15 @@ use axum::http::StatusCode;
 use axum::routing::{get, post};
 use axum::{middleware, Json, Router};
 use proto::{
-    error_code, CreateProjectRequest, DeployRequest, Deployment, DeploymentLogs, DeploymentStatus, LogKind, Project,
-    WorkloadKind,
+    error_code, AddServiceRequest, CreateProjectRequest, DeployRequest, Deployment, DeploymentLogs, DeploymentStatus,
+    LogKind, LogsResponse, Project, ServiceInfo, ServiceKind, WorkloadKind,
 };
 use serde::Deserialize;
 use serde_json::json;
 
 use crate::error::{ApiResult, AppError};
 use crate::reconcile::Report;
-use crate::{auth, db, deploy, hostagent, jobs, reconcile, AppState};
+use crate::{auth, db, dbvm, deploy, hostagent, jobs, reconcile, AppState};
 
 pub fn router(state: AppState) -> Router {
     Router::new()
@@ -25,6 +25,9 @@ pub fn router(state: AppState) -> Router {
         .route("/projects/{name}/deployments", get(list_deployments))
         .route("/projects/{name}/deployments/{id}", get(get_deployment))
         .route("/projects/{name}/logs", get(logs))
+        .route("/projects/{name}/services", get(list_services).post(add_service))
+        .route("/projects/{name}/services/{kind}", get(get_service).delete(remove_service))
+        .route("/projects/{name}/services/{kind}/logs", get(service_logs))
         .route("/admin/reconcile", post(reconcile_now))
         .route_layer(middleware::from_fn_with_state(state.clone(), auth::require_token))
         .route("/health", get(|| async { Json(json!({ "ok": true })) }))
@@ -68,7 +71,19 @@ async fn reanalyze(State(st): State<AppState>, Path(name): Path<String>) -> ApiR
     Ok(Json(project))
 }
 
-async fn delete_project(State(st): State<AppState>, Path(name): Path<String>) -> ApiResult<StatusCode> {
+#[derive(Deserialize)]
+struct DeleteQuery {
+    /// Also delete the database volumes and passwords. Default false: the data is kept, and a
+    /// project created again under the same name gets it back.
+    #[serde(default)]
+    delete_data: bool,
+}
+
+async fn delete_project(
+    State(st): State<AppState>,
+    Path(name): Path<String>,
+    Query(q): Query<DeleteQuery>,
+) -> ApiResult<StatusCode> {
     project(&st, &name).await?;
     if jobs::has_running(&st.db, &name).await? {
         return Err(AppError::new(
@@ -84,6 +99,9 @@ async fn delete_project(State(st): State<AppState>, Path(name): Path<String>) ->
             let agent_url = deploy::agent_url_for(&st, d.host.as_deref()).await;
             hostagent::delete_vm(&st.http, &agent_url, &vm.id).await?;
         }
+    }
+    for row in db::list_services(&st.db, &name).await? {
+        dbvm::remove(&st, &row, q.delete_data).await?;
     }
     db::delete_project(&st.db, &name).await?;
     Ok(StatusCode::NO_CONTENT)
@@ -104,6 +122,9 @@ async fn deploy(
     }
     if req.vcpus == Some(0) || req.mem_mib.is_some_and(|m| m < 128) {
         return Err(bad_request("need vcpus >= 1 and mem_mib >= 128"));
+    }
+    if req.kind == Some(WorkloadKind::Service) {
+        return Err(bad_request("kind service is for the project's database VMs; deploy an app as web or worker"));
     }
     if req.kind == Some(WorkloadKind::Worker) && req.port.is_some() {
         return Err(bad_request("a worker has no port; drop port, or deploy with kind web"));
@@ -218,6 +239,95 @@ async fn logs(
         return Err(AppError::new(StatusCode::NOT_FOUND, msg));
     }
     Ok(Json(DeploymentLogs { id: d.id, kind, source: "stored".into(), lines }))
+}
+
+// ---------------------------------------------------------------- services
+
+fn service_kind(kind: &str) -> ApiResult<ServiceKind> {
+    db::parse_kind(kind).ok_or_else(|| {
+        bad_request(&format!(
+            "unknown service kind {kind:?}; use postgres, redis, mysql, mongo, object_storage, email or auth"
+        ))
+    })
+}
+
+async fn service_row(st: &AppState, name: &str, kind: ServiceKind) -> ApiResult<db::ServiceRow> {
+    db::get_service(&st.db, name, kind).await?.ok_or_else(|| {
+        AppError::new(StatusCode::NOT_FOUND, format!("{name} has no {} service", db::kind_str(kind)))
+            .hint(format!("it is created on deploy when detected, or with POST /projects/{name}/services"))
+    })
+}
+
+/// The project's services: database VMs with their address, state and env var names.
+async fn list_services(State(st): State<AppState>, Path(name): Path<String>) -> ApiResult<Json<Vec<ServiceInfo>>> {
+    project(&st, &name).await?;
+    let mut out = Vec::new();
+    for row in db::list_services(&st.db, &name).await? {
+        out.push(dbvm::info(&st, &row).await);
+    }
+    Ok(Json(out))
+}
+
+/// Provisions a service now (a database VM in `vm` mode) and keeps it in the project's
+/// services even if the analyzer does not detect it. Waits until it is ready.
+async fn add_service(
+    State(st): State<AppState>,
+    Path(name): Path<String>,
+    Json(req): Json<AddServiceRequest>,
+) -> ApiResult<(StatusCode, Json<ServiceInfo>)> {
+    project(&st, &name).await?;
+    let host = match dbvm::host_of(&st, &name).await? {
+        Some(h) => st.scheduler.lock().await.get(&h).cloned(),
+        None => st.scheduler.lock().await.pick().cloned(),
+    }
+    .ok_or_else(|| AppError::new(StatusCode::SERVICE_UNAVAILABLE, "no host has free capacity").code(error_code::NO_CAPACITY))?;
+    db::request_service(&st.db, &name, req.kind).await?;
+    dbvm::provision(&st, &name, req.kind, &host, None).await?;
+    let row = service_row(&st, &name, req.kind).await?;
+    Ok((StatusCode::CREATED, Json(dbvm::info(&st, &row).await)))
+}
+
+async fn get_service(
+    State(st): State<AppState>,
+    Path((name, kind)): Path<(String, String)>,
+) -> ApiResult<Json<ServiceInfo>> {
+    project(&st, &name).await?;
+    let row = service_row(&st, &name, service_kind(&kind)?).await?;
+    Ok(Json(dbvm::info(&st, &row).await))
+}
+
+/// Removes the service's VM. Its data (volume) and password are kept unless `delete_data=true`;
+/// a later deploy or `POST .../services` brings it back with the same data.
+async fn remove_service(
+    State(st): State<AppState>,
+    Path((name, kind)): Path<(String, String)>,
+    Query(q): Query<DeleteQuery>,
+) -> ApiResult<StatusCode> {
+    project(&st, &name).await?;
+    if jobs::has_running(&st.db, &name).await? {
+        return Err(AppError::new(StatusCode::CONFLICT, format!("a deploy of {name} is in progress; try again when it finishes")));
+    }
+    let row = service_row(&st, &name, service_kind(&kind)?).await?;
+    dbvm::remove(&st, &row, q.delete_data).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// The database VM's console: its start script, the database's own log lines, systemd.
+async fn service_logs(
+    State(st): State<AppState>,
+    Path((name, kind)): Path<(String, String)>,
+    Query(q): Query<LogsQuery>,
+) -> ApiResult<Json<LogsResponse>> {
+    project(&st, &name).await?;
+    let row = service_row(&st, &name, service_kind(&kind)?).await?;
+    let Some(vm_id) = row.vm_id.clone() else {
+        return Err(AppError::new(StatusCode::NOT_FOUND, format!("the {kind} service of {name} has no VM (mode {})", row.mode)));
+    };
+    let agent = deploy::agent_url_for(&st, row.host.as_deref()).await;
+    let mut logs = hostagent::logs(&st.http, &agent, &vm_id).await?;
+    let limit = q.lines.unwrap_or(200).clamp(1, 5000) as usize;
+    logs.lines = logs.lines[logs.lines.len().saturating_sub(limit)..].to_vec();
+    Ok(Json(logs))
 }
 
 async fn reconcile_now(State(st): State<AppState>) -> ApiResult<Json<Report>> {

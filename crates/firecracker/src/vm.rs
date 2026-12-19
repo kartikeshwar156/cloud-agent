@@ -24,6 +24,9 @@ pub struct VmSpec {
     pub vcpus: u8,
     pub mem_mib: u32,
     pub net: Option<NetSpec>,
+    /// More disks (volumes), attached after the root disk in this order: `/dev/vdb`, `/dev/vdc`, ...
+    /// Mount them by filesystem UUID; device names are not a stable contract.
+    pub drives: Vec<PathBuf>,
 }
 
 #[derive(Debug, Clone)]
@@ -102,6 +105,23 @@ impl RunningVm {
         let _ = self.child.wait().await;
         Ok(())
     }
+
+    /// Asks the guest to shut down (Ctrl-Alt-Del: systemd stops every service, then reboots,
+    /// which ends the VM with `reboot=k`), waits up to `grace`, then kills it. For databases,
+    /// so they flush and close their files.
+    pub async fn stop(mut self, grace: Duration) -> Result<()> {
+        if !self.has_exited() {
+            let asked = self
+                .client
+                .put("/actions", &InstanceAction { action_type: ActionType::SendCtrlAltDel })
+                .await;
+            if asked.is_ok() && self.wait_exit(grace).await {
+                return Ok(());
+            }
+            tracing::warn!(work_dir = %self.work_dir.display(), "guest did not shut down in time; killing it");
+        }
+        self.shutdown().await
+    }
 }
 
 /// Start `firecracker --api-sock ...`, configure it through the API and boot the guest.
@@ -163,6 +183,20 @@ pub async fn spawn_and_boot(spec: &VmSpec) -> Result<RunningVm> {
         },
     )
     .await?;
+
+    for (i, drive) in spec.drives.iter().enumerate() {
+        let id = format!("vol{}", i + 1);
+        api.put(
+            &format!("/drives/{id}"),
+            &Drive {
+                drive_id: id.clone(),
+                path_on_host: path_str(drive),
+                is_root_device: false,
+                is_read_only: false,
+            },
+        )
+        .await?;
+    }
 
     if let Some(net) = &spec.net {
         api.put(

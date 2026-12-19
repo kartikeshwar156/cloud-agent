@@ -1,14 +1,19 @@
 //! Managed services that get wired into an app as environment variables.
 //!
-//! | kind           | status      | plan                                                   |
-//! |----------------|-------------|--------------------------------------------------------|
-//! | postgres       | working     | shared cluster, one database + role per project        |
-//! | redis          | TODO        | Valkey (BSD licensed; Redis itself changed license)    |
-//! | mongo          | TODO        | FerretDB on Postgres (MongoDB is SSPL)                 |
-//! | mysql          | TODO        | shared MySQL/MariaDB, one database + user per project  |
-//! | object_storage | TODO        | Garage / SeaweedFS, or resell R2/B2 at first           |
-//! | email          | TODO        | your API in front of SES/Postmark; DKIM/SPF via DNS    |
-//! | auth           | TODO        | per-project OIDC issuer on Zitadel or Ory              |
+//! Two modes ([`ServicesMode`], env `CA_SERVICES_MODE`):
+//! - `vm` (default): each project gets its own database microVM per kind, with a volume
+//!   ([`vm`]: Postgres 18 + pgvector, Valkey 9). The control plane runs them.
+//! - `shared`: a role + database on one shared server per kind (below).
+//!
+//! | kind           | vm mode            | shared mode                                    |
+//! |----------------|--------------------|------------------------------------------------|
+//! | postgres       | working (postgres18) | working: one database + role per project     |
+//! | redis          | working (valkey9)  | TODO                                           |
+//! | mongo          | Phase 2F (FerretDB) | TODO: FerretDB on Postgres (MongoDB is SSPL)  |
+//! | mysql          | Phase 2E (MySQL 8.4) | TODO: one database + user per project        |
+//! | object_storage | -                  | TODO: Garage / SeaweedFS, or resell R2/B2       |
+//! | email          | -                  | TODO: an API in front of SES/Postmark           |
+//! | auth           | -                  | TODO: per-project OIDC issuer (Zitadel, Ory)    |
 //!
 //! Values may contain [`proto::HOST_GATEWAY_PLACEHOLDER`]; the host agent swaps it for the
 //! VM's gateway IP, which is where host-run services are reachable from inside the VM.
@@ -21,13 +26,44 @@ mod postgres;
 mod redis;
 mod storage;
 mod util;
+pub mod vm;
+
+pub use util::random_hex;
 
 use std::collections::BTreeMap;
 
 use proto::ServiceKind;
 
+/// Where a project's databases run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ServicesMode {
+    /// Their own microVM per project and kind ([`vm`]).
+    #[default]
+    Vm,
+    /// A role on a shared server per kind.
+    Shared,
+}
+
+impl ServicesMode {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "vm" => Some(Self::Vm),
+            "shared" => Some(Self::Shared),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Vm => "vm",
+            Self::Shared => "shared",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct ServicesConfig {
+    pub mode: ServicesMode,
     /// e.g. `postgres://postgres:secret@127.0.0.1:5432/postgres` (env `CA_POSTGRES_ADMIN_URL`).
     pub postgres_admin_url: Option<String>,
     /// Port the shared Postgres listens on, as seen from VMs.

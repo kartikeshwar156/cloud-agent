@@ -15,6 +15,14 @@ pub struct Config {
     /// Finished builds (`<build id>.ext4`) waiting to be booted. Env `CA_ARTIFACTS_DIR`.
     /// Best on the same filesystem as `work_dir`: booting moves the artifact there.
     pub artifacts_dir: PathBuf,
+    /// Persistent disks for database VMs (`<id>.ext4` + `<id>.json`). Env `CA_VOLUMES_DIR`.
+    /// Never cleaned up automatically: deleting a volume is always an explicit request.
+    pub volumes_dir: PathBuf,
+    /// Saved specs of durable VMs (`<id>.json`), booted again when the host agent starts.
+    pub specs_dir: PathBuf,
+    /// How long a durable VM gets to shut down cleanly before it is killed.
+    /// Env `CA_STOP_GRACE_SECS` (20).
+    pub stop_grace: std::time::Duration,
     pub guest_agent_bin: Option<PathBuf>,
     pub boot_args: String,
     pub nameserver: String,
@@ -57,6 +65,13 @@ impl Config {
             artifacts_dir: var("CA_ARTIFACTS_DIR")
                 .map(PathBuf::from)
                 .unwrap_or_else(|| state_dir.join("artifacts")),
+            volumes_dir: var("CA_VOLUMES_DIR")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| state_dir.join("volumes")),
+            specs_dir: state_dir.join("specs"),
+            stop_grace: std::time::Duration::from_secs(
+                var("CA_STOP_GRACE_SECS").and_then(|v| v.parse().ok()).unwrap_or(20),
+            ),
             work_dir,
             guest_agent_bin: var("CA_GUEST_AGENT_BIN").map(PathBuf::from),
             boot_args: var("CA_BOOT_ARGS")

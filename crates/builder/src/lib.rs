@@ -10,7 +10,7 @@
 //!   `finish_build` reads the result and removes the build-only files. The disk is then the
 //!   build artifact: a runtime image with the app and its dependencies installed.
 //! - [`bake`]: per VM. Writes networking, the app's env file, start script and systemd units
-//!   (and copies the app, when there was no build).
+//!   (and copies the app, when there was no build), and mounts the VM's volumes.
 //!
 //! Next steps:
 //! - build OCI images with Railpack/Nixpacks and convert them to ext4
@@ -49,7 +49,20 @@ pub struct BakeSpec<'a> {
     pub nameserver: &'a str,
     /// Optional `ca-guest` binary to install and start inside the VM.
     pub guest_agent_bin: Option<&'a Path>,
+    /// Volumes to mount at boot. `ca-app` starts only once they are mounted.
+    pub mounts: &'a [Mount<'a>],
 }
+
+/// A volume mounted inside the VM, found by its filesystem UUID.
+#[derive(Debug, Clone, Copy)]
+pub struct Mount<'a> {
+    pub uuid: &'a str,
+    /// Absolute path inside the VM, e.g. `/var/lib/ca-data`.
+    pub path: &'a str,
+}
+
+/// Marks the `/etc/fstab` lines this crate writes, so they are replaced on the next bake.
+const FSTAB_MARK: &str = "# cloud-agent volume";
 
 pub async fn bake(spec: &BakeSpec<'_>) -> Result<()> {
     if spec.app_dir.is_some() && spec.start_command.is_none() {
@@ -90,6 +103,8 @@ async fn write_contents(spec: &BakeSpec<'_>, mnt: &Path) -> Result<()> {
         write_unit(&units, &wants, "ca-app.service", APP_UNIT).await?;
     }
 
+    write_mounts(mnt, spec.mounts).await?;
+
     if let Some(bin) = spec.guest_agent_bin {
         let dest = mnt.join("usr/local/bin/ca-guest");
         tokio::fs::create_dir_all(dest.parent().unwrap()).await?;
@@ -100,6 +115,56 @@ async fn write_contents(spec: &BakeSpec<'_>, mnt: &Path) -> Result<()> {
         write_unit(&units, &wants, "ca-guest.service", GUEST_UNIT).await?;
     }
     Ok(())
+}
+
+/// `/etc/fstab` lines for the volumes (without `nofail`: a database must not start on an
+/// empty directory of the root disk if its volume is missing), the mount points, and a drop-in
+/// that makes `ca-app` wait for them.
+async fn write_mounts(mnt: &Path, mounts: &[Mount<'_>]) -> Result<()> {
+    for m in mounts {
+        let valid_path = m.path.starts_with('/') && m.path.len() > 1 && !m.path.contains(char::is_whitespace);
+        let valid_uuid = !m.uuid.is_empty() && m.uuid.chars().all(|c| c.is_ascii_hexdigit() || c == '-');
+        if !valid_path || !valid_uuid {
+            bail!("invalid volume mount {:?} at {:?}", m.uuid, m.path);
+        }
+    }
+    let fstab_path = mnt.join("etc/fstab");
+    let old = tokio::fs::read_to_string(&fstab_path).await.unwrap_or_default();
+    tokio::fs::write(&fstab_path, fstab(&old, mounts)).await?;
+
+    let dropin_dir = mnt.join("etc/systemd/system/ca-app.service.d");
+    let dropin = dropin_dir.join("ca-volumes.conf");
+    if mounts.is_empty() {
+        let _ = tokio::fs::remove_file(&dropin).await;
+        return Ok(());
+    }
+    for m in mounts {
+        tokio::fs::create_dir_all(mnt.join(m.path.trim_start_matches('/'))).await?;
+    }
+    tokio::fs::create_dir_all(&dropin_dir).await?;
+    tokio::fs::write(&dropin, app_mounts_dropin(mounts)).await?;
+    Ok(())
+}
+
+/// `old` without lines from an earlier bake, plus one line per volume.
+fn fstab(old: &str, mounts: &[Mount<'_>]) -> String {
+    let mut out: String = old
+        .lines()
+        .filter(|l| !l.ends_with(FSTAB_MARK))
+        .map(|l| format!("{l}\n"))
+        .collect();
+    for m in mounts {
+        out.push_str(&format!(
+            "UUID={} {} ext4 defaults,x-systemd.device-timeout=30s 0 2 {FSTAB_MARK}\n",
+            m.uuid, m.path
+        ));
+    }
+    out
+}
+
+fn app_mounts_dropin(mounts: &[Mount<'_>]) -> String {
+    let paths: Vec<&str> = mounts.iter().map(|m| m.path).collect();
+    format!("[Unit]\nRequiresMountsFor={}\n", paths.join(" "))
 }
 
 // ---------------------------------------------------------------- builds
@@ -428,6 +493,24 @@ mod tests {
         assert!(unit.contains("ip route replace default via 172.16.1.1 2>/dev/null && break"));
         assert!(unit.contains("done; ip route replace default via 172.16.1.1'\n"));
         assert!(unit.contains("echo \"nameserver 1.1.1.1\" > /etc/resolv.conf"));
+    }
+
+    #[test]
+    fn volumes_are_mounted_by_uuid_and_the_app_waits_for_them() {
+        let mounts = [Mount { uuid: "0b5e6a2c-1111-4222-8333-444455556666", path: "/var/lib/ca-data" }];
+        let old = format!("LABEL=root / ext4 defaults 0 1\nUUID=old /x ext4 defaults 0 2 {FSTAB_MARK}\n");
+        let new = fstab(&old, &mounts);
+        assert_eq!(
+            new,
+            format!(
+                "LABEL=root / ext4 defaults 0 1\n\
+                 UUID=0b5e6a2c-1111-4222-8333-444455556666 /var/lib/ca-data ext4 defaults,x-systemd.device-timeout=30s 0 2 {FSTAB_MARK}\n"
+            ),
+            "the old volume line is replaced, the rest kept"
+        );
+        assert!(!new.contains("nofail"), "a missing volume must stop the boot, not start on an empty dir");
+        assert_eq!(fstab(&new, &[]), "LABEL=root / ext4 defaults 0 1\n");
+        assert_eq!(app_mounts_dropin(&mounts), "[Unit]\nRequiresMountsFor=/var/lib/ca-data\n");
     }
 
     #[test]

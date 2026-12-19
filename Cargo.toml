@@ -19,6 +19,8 @@ tokio-postgres = "0.7"
 sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "postgres", "macros", "migrate", "json"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+# AES-256-GCM for the secrets store (already in the tree through rustls).
+ring = "0.17"
 
 # internal crates
 proto = { path = "crates/proto" }

@@ -4,8 +4,8 @@ use std::collections::HashMap;
 
 use anyhow::{Context, Result};
 use proto::{
-    BuildSummary, DeployRequest, Deployment, DeploymentStatus, LogKind, Manifest, Project, ServiceStatus, VmInfo,
-    WorkloadKind,
+    BuildSummary, DeployRequest, Deployment, DeploymentStatus, LogKind, Manifest, Project, ServiceKind, ServiceStatus,
+    VmInfo, WorkloadKind,
 };
 use sqlx::postgres::PgPoolOptions;
 use sqlx::types::Json;
@@ -452,18 +452,163 @@ pub async fn latest_deployment(db: &PgPool, project: &str) -> Result<Option<Depl
 
 // ---------------------------------------------------------------- services
 
+/// `postgres`, `redis`, ...: the serde name of a service kind.
+pub fn kind_str(kind: ServiceKind) -> String {
+    serde_json::to_value(kind).ok().and_then(|v| v.as_str().map(str::to_owned)).unwrap_or_default()
+}
+
+pub fn parse_kind(s: &str) -> Option<ServiceKind> {
+    serde_json::from_value(serde_json::Value::String(s.to_string())).ok()
+}
+
+const SERVICE_COLUMNS: &str = "project, kind, mode, status, detail, requested, vm_id, host, ip, port, net_index, \
+     volume, size_mib, image, env_names, secret_ref";
+
+#[derive(Debug, Clone, FromRow)]
+pub struct ServiceRow {
+    pub project: String,
+    pub kind: String,
+    pub mode: String,
+    pub status: String,
+    pub detail: String,
+    pub requested: bool,
+    pub vm_id: Option<String>,
+    pub host: Option<String>,
+    pub ip: Option<String>,
+    pub port: Option<i32>,
+    pub net_index: Option<i32>,
+    pub volume: Option<String>,
+    pub size_mib: Option<i32>,
+    pub image: Option<String>,
+    pub env_names: Json<Vec<String>>,
+    pub secret_ref: Option<String>,
+}
+
+impl ServiceRow {
+    pub fn kind(&self) -> Option<ServiceKind> {
+        parse_kind(&self.kind)
+    }
+}
+
+/// Shared mode: only the status (the shared server has no VM).
 pub async fn upsert_service_instance(db: &PgPool, project: &str, status: &ServiceStatus) -> Result<()> {
-    let kind = serde_json::to_value(status.kind)?;
     sqlx::query(
-        "INSERT INTO service_instances (project, kind, status, detail) VALUES ($1, $2, $3, $4)
+        "INSERT INTO service_instances (project, kind, status, detail, mode) VALUES ($1, $2, $3, $4, 'shared')
          ON CONFLICT (project, kind) DO UPDATE
          SET status = EXCLUDED.status, detail = EXCLUDED.detail, updated_at = now()",
     )
     .bind(project)
-    .bind(kind.as_str().unwrap_or_default())
+    .bind(kind_str(status.kind))
     .bind(if status.ready { "ready" } else { "pending" })
     .bind(&status.detail)
     .execute(db)
     .await?;
+    Ok(())
+}
+
+/// What a database VM looks like once it is up.
+pub struct VmService<'a> {
+    pub vm_id: &'a str,
+    pub host: &'a str,
+    pub ip: &'a str,
+    pub port: u16,
+    pub net_index: u8,
+    pub volume: &'a str,
+    pub size_mib: u32,
+    pub image: &'a str,
+    pub env_names: Vec<String>,
+    pub secret_ref: &'a str,
+    pub ready: bool,
+    pub detail: &'a str,
+}
+
+pub async fn record_vm_service(db: &PgPool, project: &str, kind: ServiceKind, v: &VmService<'_>) -> Result<()> {
+    sqlx::query(
+        "INSERT INTO service_instances
+           (project, kind, mode, status, detail, vm_id, host, ip, port, net_index, volume, size_mib, image,
+            env_names, secret_ref)
+         VALUES ($1, $2, 'vm', $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
+         ON CONFLICT (project, kind) DO UPDATE
+         SET mode = 'vm', status = EXCLUDED.status, detail = EXCLUDED.detail, vm_id = EXCLUDED.vm_id,
+             host = EXCLUDED.host, ip = EXCLUDED.ip, port = EXCLUDED.port, net_index = EXCLUDED.net_index,
+             volume = EXCLUDED.volume, size_mib = EXCLUDED.size_mib, image = EXCLUDED.image,
+             env_names = EXCLUDED.env_names, secret_ref = EXCLUDED.secret_ref, updated_at = now()",
+    )
+    .bind(project)
+    .bind(kind_str(kind))
+    .bind(if v.ready { "ready" } else { "pending" })
+    .bind(v.detail)
+    .bind(v.vm_id)
+    .bind(v.host)
+    .bind(v.ip)
+    .bind(i32::from(v.port))
+    .bind(i32::from(v.net_index))
+    .bind(v.volume)
+    .bind(v.size_mib as i32)
+    .bind(v.image)
+    .bind(Json(&v.env_names))
+    .bind(v.secret_ref)
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
+pub async fn set_service_status(db: &PgPool, project: &str, kind: ServiceKind, ready: bool, detail: &str) -> Result<()> {
+    sqlx::query(
+        "UPDATE service_instances SET status = $3, detail = $4, updated_at = now() WHERE project = $1 AND kind = $2",
+    )
+    .bind(project)
+    .bind(kind_str(kind))
+    .bind(if ready { "ready" } else { "pending" })
+    .bind(detail)
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
+/// Marks a service as wanted even though the analyzer did not detect it.
+pub async fn request_service(db: &PgPool, project: &str, kind: ServiceKind) -> Result<()> {
+    sqlx::query(
+        "INSERT INTO service_instances (project, kind, status, detail, requested)
+         VALUES ($1, $2, 'pending', 'requested', true)
+         ON CONFLICT (project, kind) DO UPDATE SET requested = true, updated_at = now()",
+    )
+    .bind(project)
+    .bind(kind_str(kind))
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
+pub async fn list_services(db: &PgPool, project: &str) -> Result<Vec<ServiceRow>> {
+    Ok(sqlx::query_as(&format!("SELECT {SERVICE_COLUMNS} FROM service_instances WHERE project = $1 ORDER BY kind"))
+        .bind(project)
+        .fetch_all(db)
+        .await?)
+}
+
+pub async fn get_service(db: &PgPool, project: &str, kind: ServiceKind) -> Result<Option<ServiceRow>> {
+    Ok(sqlx::query_as(&format!("SELECT {SERVICE_COLUMNS} FROM service_instances WHERE project = $1 AND kind = $2"))
+        .bind(project)
+        .bind(kind_str(kind))
+        .fetch_optional(db)
+        .await?)
+}
+
+/// Every service that runs in its own VM (for reconcile).
+pub async fn vm_services(db: &PgPool) -> Result<Vec<ServiceRow>> {
+    Ok(sqlx::query_as(&format!(
+        "SELECT {SERVICE_COLUMNS} FROM service_instances WHERE mode = 'vm' AND vm_id IS NOT NULL"
+    ))
+    .fetch_all(db)
+    .await?)
+}
+
+pub async fn delete_service(db: &PgPool, project: &str, kind: ServiceKind) -> Result<()> {
+    sqlx::query("DELETE FROM service_instances WHERE project = $1 AND kind = $2")
+        .bind(project)
+        .bind(kind_str(kind))
+        .execute(db)
+        .await?;
     Ok(())
 }

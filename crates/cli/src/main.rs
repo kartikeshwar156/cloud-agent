@@ -97,10 +97,52 @@ enum Cmd {
     },
     /// Stop a project's deployment.
     Stop { name: String },
+    /// A project's databases (each in its own VM): list them, or add/show/logs/remove one.
+    Services {
+        name: String,
+        #[command(subcommand)]
+        action: Option<ServiceCmd>,
+    },
+    /// Delete a project: its app VM and its database VMs. The databases' data (volumes) and
+    /// passwords are kept, unless --delete-data.
+    Delete {
+        name: String,
+        /// Also delete the databases' volumes and passwords. Cannot be undone.
+        #[arg(long, requires = "confirm")]
+        delete_data: bool,
+        /// Required with --delete-data.
+        #[arg(long)]
+        confirm: bool,
+    },
     /// List projects.
     Projects,
     /// List VMs on the host agent (debugging).
     Vms,
+}
+
+#[derive(Subcommand)]
+enum ServiceCmd {
+    /// Add a database VM even if the analyzer did not detect one (postgres, redis/valkey).
+    /// Waits until it is ready; the next deploy gets its env vars.
+    Add { kind: String },
+    /// One service: VM, address, state, env var names, connection URL (password masked).
+    Show { kind: String },
+    /// The database VM's console.
+    Logs {
+        kind: String,
+        #[arg(long)]
+        lines: Option<u32>,
+    },
+    /// Stop and remove the database VM. Its data and password are kept unless --delete-data.
+    Remove {
+        kind: String,
+        /// Also delete its volume and password. Cannot be undone.
+        #[arg(long, requires = "confirm")]
+        delete_data: bool,
+        /// Required with --delete-data.
+        #[arg(long)]
+        confirm: bool,
+    },
 }
 
 /// Why a command failed: the error body to print and the exit code.
@@ -202,6 +244,7 @@ async fn run(cli: &Cli) -> Result<Output, Failure> {
                 let hint = match code.as_str() {
                     error_code::BUILD_FAILED => format!("see the build output: ca logs {name} --kind build"),
                     error_code::IMAGE_MISSING => "an operator must install the runtime image on the host".into(),
+                    error_code::SERVICE_FAILED => format!("see the database console: ca services {name} logs <kind>"),
                     _ => format!("see the console: ca logs {name} --deployment {id}"),
                 };
                 let status = done["status"].as_str().unwrap_or_default();
@@ -237,6 +280,44 @@ async fn run(cli: &Cli) -> Result<Output, Failure> {
         Cmd::Stop { name } => {
             call(cli, &http, reqwest::Method::DELETE, &format!("/projects/{name}/deploy"), None).await?;
             Ok(Output::Message(format!("stopped {name}"), json!({ "stopped": name })))
+        }
+        Cmd::Services { name, action } => {
+            let base = format!("/projects/{name}/services");
+            match action {
+                None => Ok(Output::Json(call(cli, &http, reqwest::Method::GET, &base, None).await?)),
+                Some(ServiceCmd::Add { kind }) => {
+                    if cli.format == Format::Text {
+                        eprintln!("starting the {kind} VM of {name} (the first boot can take a minute)...");
+                    }
+                    let body = json!({ "kind": kind });
+                    Ok(Output::Json(call(cli, &http, reqwest::Method::POST, &base, Some(body)).await?))
+                }
+                Some(ServiceCmd::Show { kind }) => {
+                    Ok(Output::Json(call(cli, &http, reqwest::Method::GET, &format!("{base}/{kind}"), None).await?))
+                }
+                Some(ServiceCmd::Logs { kind, lines }) => {
+                    let mut path = format!("{base}/{kind}/logs");
+                    if let Some(n) = lines {
+                        path.push_str(&format!("?lines={n}"));
+                    }
+                    Ok(Output::Lines(call(cli, &http, reqwest::Method::GET, &path, None).await?))
+                }
+                Some(ServiceCmd::Remove { kind, delete_data, .. }) => {
+                    let path = format!("{base}/{kind}?delete_data={delete_data}");
+                    call(cli, &http, reqwest::Method::DELETE, &path, None).await?;
+                    let what = if *delete_data { "removed, data deleted" } else { "removed, data kept" };
+                    Ok(Output::Message(
+                        format!("{kind} of {name}: {what}"),
+                        json!({ "removed": kind, "project": name, "data_deleted": delete_data }),
+                    ))
+                }
+            }
+        }
+        Cmd::Delete { name, delete_data, .. } => {
+            let path = format!("/projects/{name}?delete_data={delete_data}");
+            call(cli, &http, reqwest::Method::DELETE, &path, None).await?;
+            let what = if *delete_data { "database data deleted" } else { "database data kept" };
+            Ok(Output::Message(format!("deleted {name} ({what})"), json!({ "deleted": name, "data_deleted": delete_data })))
         }
         Cmd::Projects => Ok(Output::Json(call(cli, &http, reqwest::Method::GET, "/projects", None).await?)),
         Cmd::Vms => {

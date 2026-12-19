@@ -4,6 +4,8 @@
 //!   GET /health                 uptime, memory, load, whether `ca-app` is active and how often
 //!                               systemd restarted it
 //!   GET /ready?check=tcp:PORT   200 if something accepts connections on 127.0.0.1:PORT, else 503
+//!   GET /ready?check=file:PATH  200 if PATH (under /run/) exists, else 503; a database VM's
+//!                               start script creates /run/ca-ready once it accepts clients
 //!
 //! The host agent's readiness probe connects to the app from the host; when that fails it asks
 //! `/ready` here, to tell "not started yet" from "listening on 127.0.0.1 only".
@@ -82,9 +84,15 @@ fn health() -> String {
 }
 
 /// `check=tcp:PORT`: can we connect to the app from inside the VM?
+/// `check=file:PATH`: has the service's start script marked it ready?
 fn ready(query: &str) -> (&'static str, String) {
+    if let Some(path) = parse_file_check(query) {
+        let exists = std::path::Path::new(&path).exists();
+        let body = format!("{{\"ready\":{exists},\"check\":\"file:{}\"}}", json_escape(&path));
+        return (if exists { "200 OK" } else { "503 Service Unavailable" }, body);
+    }
     let Some(port) = parse_tcp_check(query) else {
-        return ("400 Bad Request", "{\"error\":\"use ?check=tcp:PORT\"}".to_string());
+        return ("400 Bad Request", "{\"error\":\"use ?check=tcp:PORT or ?check=file:/run/NAME\"}".to_string());
     };
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
     match TcpStream::connect_timeout(&addr, Duration::from_secs(1)) {
@@ -103,6 +111,15 @@ fn parse_tcp_check(query: &str) -> Option<u16> {
         .and_then(|c| c.strip_prefix("tcp:").or_else(|| c.strip_prefix("tcp%3A")))
         .and_then(|p| p.parse().ok())
         .filter(|p| *p > 0)
+}
+
+/// Only files under `/run/`: markers, not a way to probe the VM's disk.
+fn parse_file_check(query: &str) -> Option<String> {
+    let value = query.split('&').find_map(|kv| kv.strip_prefix("check="))?;
+    let path = value.strip_prefix("file:").or_else(|| value.strip_prefix("file%3A"))?;
+    let path = path.replace("%2F", "/").replace("%2f", "/");
+    let safe = path.starts_with("/run/") && !path.contains("..") && path.len() > "/run/".len();
+    safe.then_some(path)
 }
 
 fn json_escape(s: &str) -> String {
@@ -128,6 +145,20 @@ mod tests {
         assert_eq!(parse_tcp_check("check=tcp:0"), None);
         assert_eq!(parse_tcp_check("check=pg"), None);
         assert_eq!(parse_tcp_check(""), None);
+    }
+
+    #[test]
+    fn file_checks_are_limited_to_run() {
+        assert_eq!(parse_file_check("check=file:/run/ca-ready").as_deref(), Some("/run/ca-ready"));
+        assert_eq!(parse_file_check("check=file%3A%2Frun%2Fca-ready").as_deref(), Some("/run/ca-ready"));
+        assert_eq!(parse_file_check("check=file:/etc/shadow"), None);
+        assert_eq!(parse_file_check("check=file:/run/../etc/shadow"), None);
+        assert_eq!(parse_file_check("check=file:/run/"), None);
+        assert_eq!(parse_file_check("check=tcp:80"), None);
+
+        let (status, body) = ready("check=file:/run/ca-test-does-not-exist");
+        assert_eq!(status, "503 Service Unavailable");
+        assert!(body.contains("\"ready\":false"), "{body}");
     }
 
     #[test]

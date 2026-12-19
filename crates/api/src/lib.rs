@@ -5,7 +5,7 @@
 //!   GET    /projects
 //!   POST   /projects                         {name, path}  -> analyze + register
 //!   GET    /projects/{name}
-//!   DELETE /projects/{name}
+//!   DELETE /projects/{name}                  ?delete_data=true also deletes database volumes
 //!   POST   /projects/{name}/analyze
 //!   POST   /projects/{name}/deploy           {kind?, start_command?, build_command?, port?,
 //!                                             vcpus?, mem_mib?}
@@ -14,6 +14,11 @@
 //!   GET    /projects/{name}/deployments      history, newest first (?limit=20)
 //!   GET    /projects/{name}/deployments/{id}
 //!   GET    /projects/{name}/logs             ?kind=runtime|build|deploy&deployment=ID&lines=N
+//!   GET    /projects/{name}/services         database VMs: address, state, env names
+//!   POST   /projects/{name}/services         {kind} -> provision now (also if not detected)
+//!   GET    /projects/{name}/services/{kind}
+//!   DELETE /projects/{name}/services/{kind}  ?delete_data=true; else the data is kept
+//!   GET    /projects/{name}/services/{kind}/logs   the database VM's console
 //!   POST   /admin/reconcile                  compare DB with host agents now
 //!
 //! State lives in Postgres (`CA_DATABASE_URL`); migrations in `migrations/` run on start.
@@ -22,12 +27,14 @@
 mod auth;
 pub mod config;
 pub mod db;
+pub mod dbvm;
 pub mod deploy;
 pub mod error;
 pub mod hostagent;
 pub mod jobs;
 pub mod reconcile;
 pub mod routes;
+pub mod secrets;
 
 use std::sync::Arc;
 

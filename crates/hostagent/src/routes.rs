@@ -2,11 +2,14 @@ use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
-use proto::{BuildRequest, BuildResult, CreateVmRequest, LogsResponse, ReadyResponse, SnapshotInfo, VmInfo, WorkloadKind};
+use proto::{
+    BuildRequest, BuildResult, CreateVmRequest, LogsResponse, ReadyResponse, SnapshotInfo, VmInfo, VolumeInfo,
+    VolumeRequest, WorkloadKind, SERVICE_READY_FILE,
+};
 use serde_json::{json, Value};
 
 use crate::error::{self, ApiResult, AppError};
-use crate::state::{self, AppState};
+use crate::state::{self, AppState, ReserveError};
 
 pub fn router(state: AppState) -> Router {
     Router::new()
@@ -20,14 +23,20 @@ pub fn router(state: AppState) -> Router {
         .route("/vms/{id}/pause", post(pause_vm))
         .route("/vms/{id}/resume", post(resume_vm))
         .route("/vms/{id}/snapshot", post(snapshot_vm))
+        .route("/volumes", get(list_volumes).post(create_volume))
+        .route("/volumes/{id}", get(get_volume).delete(delete_volume))
         .with_state(state)
 }
 
 async fn health(State(st): State<AppState>) -> Json<Value> {
-    let vms = st.inner.lock().await.vms.len();
-    Json(json!({ "ok": true, "vms": vms, "images": st.images() }))
+    let (vms, down) = {
+        let inner = st.inner.lock().await;
+        (inner.vms.len(), inner.down.len())
+    };
+    Json(json!({ "ok": true, "vms": vms, "restarting": down, "images": st.images() }))
 }
 
+/// Running VMs, and durable VMs that are down (`state: restarting`).
 async fn list_vms(State(st): State<AppState>) -> Json<Vec<VmInfo>> {
     let mut inner = st.inner.lock().await;
     let mut out: Vec<VmInfo> = inner
@@ -40,6 +49,7 @@ async fn list_vms(State(st): State<AppState>) -> Json<Vec<VmInfo>> {
             e.info.clone()
         })
         .collect();
+    out.extend(inner.down.values().map(|d| d.info.clone()));
     out.sort_by_key(|v| v.index);
     Json(out)
 }
@@ -68,11 +78,21 @@ fn check_image(st: &AppState, image: Option<&str>) -> ApiResult<()> {
         .map_err(|msg| AppError::with_code(StatusCode::UNPROCESSABLE_ENTITY, error::IMAGE_MISSING, msg))
 }
 
-async fn reserve(st: &AppState, id: &str) -> ApiResult<u8> {
-    st.reserve(id).await.map_err(|e| match e {
-        Some(msg) => AppError::new(StatusCode::CONFLICT, msg),
-        None => AppError::new(StatusCode::SERVICE_UNAVAILABLE, "no free network slots"),
+async fn reserve(st: &AppState, id: &str, preferred: Option<u8>, volumes: &[String]) -> ApiResult<u8> {
+    st.reserve(id, preferred, volumes).await.map_err(|e| match e {
+        ReserveError::Exists(msg) | ReserveError::VolumeBusy(msg) => AppError::new(StatusCode::CONFLICT, msg),
+        ReserveError::NoCapacity => AppError::new(StatusCode::SERVICE_UNAVAILABLE, "no free network slots"),
     })
+}
+
+fn check_mount(path: &str) -> ApiResult<()> {
+    let ok = path.starts_with('/') && path.len() > 1 && !path.contains(char::is_whitespace) && !path.contains("..");
+    let reserved = ["/", "/app", "/etc", "/usr", "/bin", "/sbin", "/lib", "/proc", "/sys", "/dev", "/run", "/tmp"];
+    if ok && !reserved.contains(&path.trim_end_matches('/')) {
+        Ok(())
+    } else {
+        Err(AppError::new(StatusCode::BAD_REQUEST, format!("invalid mount point {path:?}")))
+    }
 }
 
 async fn create_vm(
@@ -94,8 +114,22 @@ async fn create_vm(
         }
         None => check_image(&st, req.image.as_deref())?,
     }
+    for m in &req.volumes {
+        check_id(&m.volume)?;
+        check_mount(&m.mount)?;
+    }
+    for l in &req.links {
+        check_id(&l.vm)?;
+        if l.port == 0 || l.vm == req.id {
+            return Err(AppError::new(StatusCode::BAD_REQUEST, format!("invalid link to {}:{}", l.vm, l.port)));
+        }
+    }
+    if req.kind == WorkloadKind::Service && req.port.is_none() {
+        return Err(AppError::new(StatusCode::BAD_REQUEST, "a service VM needs a port"));
+    }
 
-    let index = reserve(&st, &req.id).await?;
+    let volumes: Vec<String> = req.volumes.iter().map(|m| m.volume.clone()).collect();
+    let index = reserve(&st, &req.id, req.index, &volumes).await?;
     // In its own task: if the caller disconnects, the boot still finishes and the network
     // slot is released or handed to the VM, never leaked.
     let task = tokio::spawn(async move {
@@ -103,6 +137,9 @@ async fn create_vm(
             Ok(entry) => {
                 let info = entry.info.clone();
                 st.release(&req.id, index, Some(entry)).await;
+                if req.durable {
+                    st.save_spec(&info, &req).await?;
+                }
                 Ok(info)
             }
             Err(e) => {
@@ -140,7 +177,7 @@ async fn run_build(State(st): State<AppState>, Json(req): Json<BuildRequest>) ->
                 running.clone()
             }
             None => {
-                let index = reserve(&st, &req.id).await?;
+                let index = reserve(&st, &req.id, None, &[]).await?;
                 let (tx, rx) = tokio::sync::watch::channel(None);
                 builds.insert(req.id.clone(), rx.clone());
                 let st = st.clone();
@@ -183,6 +220,13 @@ async fn delete_build(State(st): State<AppState>, Path(id): Path<String>) -> Api
 async fn vm_ready(State(st): State<AppState>, Path(id): Path<String>) -> ApiResult<Json<ReadyResponse>> {
     let (info, exited) = {
         let mut inner = st.inner.lock().await;
+        if let Some(d) = inner.down.get(&id) {
+            let detail = match &d.last_error {
+                Some(e) => format!("the VM is down and will be booted again ({e})"),
+                None => "the VM is being booted again".into(),
+            };
+            return Ok(Json(ReadyResponse { id, ready: false, exited: false, app_restarts: None, detail }));
+        }
         let entry = inner.vms.get_mut(&id).ok_or_else(|| not_found(&id))?;
         let exited = entry.vm.has_exited();
         if exited {
@@ -192,13 +236,38 @@ async fn vm_ready(State(st): State<AppState>, Path(id): Path<String>) -> ApiResu
     };
     let mut resp = ReadyResponse { id, ready: false, exited, app_restarts: None, detail: String::new() };
     if exited {
-        resp.detail = "the VM has exited".into();
+        if info.durable {
+            // The supervisor boots it again; not a final state.
+            resp.exited = false;
+            resp.detail = "the VM stopped; the host agent boots it again".into();
+        } else {
+            resp.detail = "the VM has exited".into();
+        }
         return Ok(Json(resp));
     }
 
     let guest = state::guest_health(&info.guest_ip).await;
     resp.app_restarts = guest.and_then(|g| g.app_restarts);
     match (info.kind, info.port) {
+        (WorkloadKind::Service, Some(port)) => match state::tcp_open(&info.guest_ip, port).await {
+            Ok(()) => {
+                // The port opens before the start script has created the database and user.
+                let marker = state::guest_get(&info.guest_ip, &format!("/ready?check=file:{SERVICE_READY_FILE}")).await;
+                match marker {
+                    Some(v) if v["ready"] == true => {
+                        resp.ready = true;
+                        resp.detail = format!("port {port} accepts connections; the service is ready");
+                    }
+                    Some(_) => resp.detail = format!("port {port} is open; the service is still starting"),
+                    // No guest agent in this VM: the open port is all we can check.
+                    None => {
+                        resp.ready = true;
+                        resp.detail = format!("port {port} accepts connections (no guest agent to ask)");
+                    }
+                }
+            }
+            Err(e) => resp.detail = format!("nothing answers on {}:{port} yet ({e})", info.guest_ip),
+        },
         (WorkloadKind::Web, Some(port)) => match state::tcp_open(&info.guest_ip, port).await {
             Ok(()) => {
                 resp.ready = true;
@@ -236,6 +305,9 @@ async fn vm_ready(State(st): State<AppState>, Path(id): Path<String>) -> ApiResu
 
 async fn get_vm(State(st): State<AppState>, Path(id): Path<String>) -> ApiResult<Json<VmInfo>> {
     let mut inner = st.inner.lock().await;
+    if let Some(d) = inner.down.get(&id) {
+        return Ok(Json(d.info.clone()));
+    }
     let entry = inner.vms.get_mut(&id).ok_or_else(|| not_found(&id))?;
     if entry.vm.has_exited() {
         entry.info.state = "exited".into();
@@ -243,21 +315,25 @@ async fn get_vm(State(st): State<AppState>, Path(id): Path<String>) -> ApiResult
     Ok(Json(entry.info.clone()))
 }
 
+/// Stops and removes a VM. A durable VM shuts down cleanly first and is not booted again;
+/// its volumes are kept.
 async fn delete_vm(State(st): State<AppState>, Path(id): Path<String>) -> ApiResult<StatusCode> {
-    let entry = {
-        let mut inner = st.inner.lock().await;
-        let entry = inner.vms.remove(&id).ok_or_else(|| not_found(&id))?;
-        inner.used_indexes.remove(&entry.info.index);
-        entry
-    };
-    st.destroy(entry).await;
-    Ok(StatusCode::NO_CONTENT)
+    match st.remove_vm(&id).await {
+        Ok(()) => Ok(StatusCode::NO_CONTENT),
+        Err(true) => Err(not_found(&id)),
+        Err(false) => Err(AppError::new(StatusCode::CONFLICT, format!("VM {id} is booting; try again when it is up"))),
+    }
 }
 
+/// The console of a running VM, or of a durable VM's last boot while it is down.
 async fn vm_logs(State(st): State<AppState>, Path(id): Path<String>) -> ApiResult<Json<LogsResponse>> {
     let path = {
         let inner = st.inner.lock().await;
-        inner.vms.get(&id).ok_or_else(|| not_found(&id))?.vm.console_log()
+        match (inner.vms.get(&id), inner.down.get(&id)) {
+            (Some(e), _) => e.vm.console_log(),
+            (None, Some(d)) => std::path::PathBuf::from(&d.info.work_dir).join("console.log"),
+            (None, None) => return Err(not_found(&id)),
+        }
     };
     let text = tokio::fs::read_to_string(&path).await.unwrap_or_default();
     let all: Vec<&str> = text.lines().collect();
@@ -292,6 +368,62 @@ async fn snapshot_vm(State(st): State<AppState>, Path(id): Path<String>) -> ApiR
         snapshot_path: snapshot.to_string_lossy().into_owned(),
         mem_file_path: mem.to_string_lossy().into_owned(),
     }))
+}
+
+// ---------------------------------------------------------------- volumes
+
+async fn volume_with_owner(st: &AppState, mut v: VolumeInfo) -> VolumeInfo {
+    v.attached_to = st.inner.lock().await.volumes_in_use.get(&v.id).cloned();
+    v
+}
+
+async fn list_volumes(State(st): State<AppState>) -> ApiResult<Json<Vec<VolumeInfo>>> {
+    let mut out = Vec::new();
+    for v in st.volumes.list().await? {
+        out.push(volume_with_owner(&st, v).await);
+    }
+    Ok(Json(out))
+}
+
+/// 201 with the new volume, or 200 with the existing one (its size is not changed).
+async fn create_volume(
+    State(st): State<AppState>,
+    Json(req): Json<VolumeRequest>,
+) -> ApiResult<(StatusCode, Json<VolumeInfo>)> {
+    check_id(&req.id)?;
+    if !(crate::volumes::MIN_MIB..=crate::volumes::MAX_MIB).contains(&req.size_mib) {
+        return Err(AppError::new(StatusCode::BAD_REQUEST, "size_mib must be between 64 and 1048576"));
+    }
+    let (v, created) = st.volumes.create(&req.id, req.size_mib).await?;
+    let status = if created { StatusCode::CREATED } else { StatusCode::OK };
+    Ok((status, Json(volume_with_owner(&st, v).await)))
+}
+
+async fn get_volume(State(st): State<AppState>, Path(id): Path<String>) -> ApiResult<Json<VolumeInfo>> {
+    check_id(&id)?;
+    let v = st
+        .volumes
+        .get(&id)
+        .await?
+        .ok_or_else(|| AppError::new(StatusCode::NOT_FOUND, format!("volume {id} not found")))?;
+    Ok(Json(volume_with_owner(&st, v).await))
+}
+
+/// Deletes a volume and its data. Refused while a VM uses it.
+async fn delete_volume(State(st): State<AppState>, Path(id): Path<String>) -> ApiResult<StatusCode> {
+    check_id(&id)?;
+    // Hold the lock while deleting, so no VM can attach it in between.
+    let inner = st.inner.lock().await;
+    if let Some(owner) = inner.volumes_in_use.get(&id) {
+        return Err(AppError::new(StatusCode::CONFLICT, format!("volume {id} is attached to VM {owner}; delete the VM first")));
+    }
+    let existed = st.volumes.delete(&id).await?;
+    drop(inner);
+    if existed {
+        Ok(StatusCode::NO_CONTENT)
+    } else {
+        Err(AppError::new(StatusCode::NOT_FOUND, format!("volume {id} not found")))
+    }
 }
 
 fn not_found(id: &str) -> AppError {

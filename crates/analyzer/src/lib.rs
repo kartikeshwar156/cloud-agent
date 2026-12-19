@@ -20,6 +20,8 @@ use serde::{Deserialize, Serialize};
 pub enum ServiceKind {
     Postgres,
     Mysql,
+    /// Served by Valkey, so `valkey` is accepted as a name too.
+    #[serde(alias = "valkey")]
     Redis,
     Mongo,
     ObjectStorage,
@@ -90,6 +92,7 @@ const NODE_DEPS: &[(&str, ServiceKind)] = &[
     ("postgres", S::Postgres),
     ("@neondatabase/serverless", S::Postgres),
     ("@vercel/postgres", S::Postgres),
+    ("pgvector", S::Postgres),
     ("mysql", S::Mysql),
     ("mysql2", S::Mysql),
     ("mongoose", S::Mongo),
@@ -118,6 +121,7 @@ const PYTHON_DEPS: &[(&str, ServiceKind)] = &[
     ("psycopg2-binary", S::Postgres),
     ("asyncpg", S::Postgres),
     ("pg8000", S::Postgres),
+    ("pgvector", S::Postgres),
     ("pymysql", S::Mysql),
     ("mysqlclient", S::Mysql),
     ("aiomysql", S::Mysql),
@@ -490,6 +494,14 @@ mod tests {
             fs::write(full, content).unwrap();
         }
         dir
+    }
+
+    #[test]
+    fn pgvector_means_postgres() {
+        let dir = temp_project("pyvec", &[("requirements.txt", "fastapi\npgvector==0.3\n"), ("main.py", "")]);
+        assert!(analyze(&dir).unwrap().needs(ServiceKind::Postgres));
+        let dir = temp_project("nodevec", &[("package.json", r#"{"dependencies":{"pgvector":"0.2"}}"#)]);
+        assert!(analyze(&dir).unwrap().needs(ServiceKind::Postgres));
     }
 
     #[test]

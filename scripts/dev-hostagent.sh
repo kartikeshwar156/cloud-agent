@@ -5,8 +5,11 @@
 # Also builds the guest agent (static, musl) that runs inside every VM: health checks of
 # workers and the "listening on 127.0.0.1 only" hint need it. One-time setup:
 #   rustup target add x86_64-unknown-linux-musl
-# Runtime images (python312, node22) are built separately, once:
+# Runtime images are built separately, once:
 #   sudo images/build-runtime.sh python312 && sudo images/build-runtime.sh node22
+#   sudo images/build-runtime.sh postgres18 && sudo images/build-runtime.sh valkey9   (databases)
+# Database VMs keep their data on volumes in /var/lib/cloud-agent/volumes (CA_VOLUMES_DIR) and
+# are booted again when the host agent starts (saved specs in /var/lib/cloud-agent/specs).
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"

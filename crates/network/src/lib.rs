@@ -5,6 +5,11 @@
 //! The Firecracker CI rootfs runs `fcnet-setup.sh`, which derives the guest IP from the MAC,
 //! so the MAC and the tap IP have to match exactly like this.
 //!
+//! VMs can't reach each other, with one exception: a *link* lets one VM open TCP connections to
+//! one port of another (an app to its own database). Links live in their own chain,
+//! [`LINKS_CHAIN`], which is emptied whenever the host agent starts, so a link can never outlive
+//! the VMs it was made for.
+//!
 //! Shells out to `ip` and `iptables` (requires root). Next step: `rtnetlink` + nftables.
 
 use std::net::Ipv4Addr;
@@ -14,6 +19,8 @@ use serde::Serialize;
 use tokio::process::Command;
 
 pub const TAP_PREFIX: &str = "fc-tap";
+/// iptables chain holding the VM-to-VM exceptions ([`allow_link`]).
+pub const LINKS_CHAIN: &str = "CA-LINKS";
 
 #[derive(Debug, Clone, Serialize)]
 pub struct TapConfig {
@@ -65,8 +72,20 @@ pub async fn setup_host_networking(protected_ports: &[u16]) -> Result<()> {
     let taps: &str = &taps_owned;
 
     ensure_rule("nat", "POSTROUTING", &["-o", iface, "-j", "MASQUERADE"], false).await?;
-    // VMs must not talk to each other.
+    // VMs must not talk to each other...
     ensure_rule("filter", "FORWARD", &["-i", taps, "-o", taps, "-j", "DROP"], true).await?;
+    // ...except over a link. Each rule is inserted at the top, so the final order is: links,
+    // replies on connections a link allowed, DROP.
+    ensure_rule(
+        "filter",
+        "FORWARD",
+        &["-i", taps, "-o", taps, "-m", "conntrack", "--ctstate", "RELATED,ESTABLISHED", "-j", "ACCEPT"],
+        true,
+    )
+    .await?;
+    let _ = run("iptables", &["-t", "filter", "-N", LINKS_CHAIN]).await; // fails if it exists
+    run("iptables", &["-t", "filter", "-F", LINKS_CHAIN]).await?; // links of VMs that are gone
+    ensure_rule("filter", "FORWARD", &["-i", taps, "-o", taps, "-j", LINKS_CHAIN], true).await?;
     ensure_rule("filter", "FORWARD", &["-i", taps, "-o", iface, "-j", "ACCEPT"], false).await?;
     ensure_rule(
         "filter",
@@ -90,6 +109,39 @@ pub async fn setup_host_networking(protected_ports: &[u16]) -> Result<()> {
     }
     tracing::info!(%iface, "host networking ready");
     Ok(())
+}
+
+/// Lets the VM on tap `from` open TCP connections to port `port` of the VM on tap `to`.
+/// Replies pass through the RELATED,ESTABLISHED rule.
+pub async fn allow_link(from: &str, to: &str, port: u16) -> Result<()> {
+    let rule = link_rule(from, to, port);
+    let mut args = vec!["-t", "filter", "-A", LINKS_CHAIN];
+    args.extend(rule.iter().map(String::as_str));
+    run("iptables", &args).await?;
+    tracing::info!(from, to, port, "link allowed");
+    Ok(())
+}
+
+/// Removes a rule added by [`allow_link`]. Succeeds if it is gone afterwards.
+pub async fn revoke_link(from: &str, to: &str, port: u16) -> Result<()> {
+    let rule = link_rule(from, to, port);
+    let mut args = vec!["-t", "filter", "-D", LINKS_CHAIN];
+    args.extend(rule.iter().map(String::as_str));
+    if run("iptables", &args).await.is_ok() {
+        tracing::info!(from, to, port, "link revoked");
+    }
+    Ok(())
+}
+
+/// The rule of a link: new TCP connections from one tap to one port behind another.
+pub fn link_rule(from: &str, to: &str, port: u16) -> Vec<String> {
+    [
+        "-i", from, "-o", to, "-p", "tcp", "--dport", &port.to_string(), "-m", "conntrack", "--ctstate", "NEW",
+        "-j", "ACCEPT",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect()
 }
 
 /// Same as `ip -j route list default | jq -r '.[0].dev'` in your script.
@@ -147,6 +199,14 @@ mod tests {
         assert_eq!(cfg.tap_name, "fc-tap12");
         assert_eq!(cfg.guest_mac, "06:00:AC:10:0C:02");
         assert_eq!(cfg.host_ip.to_string(), "172.16.12.1");
+    }
+
+    #[test]
+    fn a_link_allows_one_port_from_one_tap_to_another() {
+        assert_eq!(
+            link_rule("fc-tap4", "fc-tap2", 5432).join(" "),
+            "-i fc-tap4 -o fc-tap2 -p tcp --dport 5432 -m conntrack --ctstate NEW -j ACCEPT"
+        );
     }
 
     #[test]

@@ -1,7 +1,7 @@
 //! The deploy pipeline, run by a job worker:
 //!
 //! ```text
-//! queued -> provisioning (analyze, services, pick a host)
+//! queued -> provisioning (analyze, pick a host, start the project's database VMs)
 //!        -> building     (only if there is a build command: a build VM installs dependencies)
 //!        -> booting      (a VM boots from the build artifact, then must pass its health check)
 //!        -> running      (it becomes the project's current deployment; the previous one stops)
@@ -19,10 +19,8 @@ use proto::{
     error_code, BuildRequest, BuildSummary, CreateVmRequest, Deployment, DeploymentStatus as S, LogKind,
     ReadyResponse, WorkloadKind,
 };
-use services::Provisioned;
-
 use crate::error::Coded;
-use crate::{db, hostagent, AppState};
+use crate::{db, dbvm, hostagent, AppState};
 
 /// Console lines kept when a new VM fails its health check.
 const FAILED_CONSOLE_LINES: usize = 50;
@@ -69,8 +67,9 @@ async fn run(st: &AppState, id: &str) -> Result<()> {
         .clone()
         .or_else(|| manifest.start_command.clone())
         .ok_or_else(|| Coded::err(error_code::NO_START_COMMAND, "no start command detected; deploy again with start_command"))?;
+    // `service` is for database VMs; the API refuses it for deploys.
     let port = match kind {
-        WorkloadKind::Web => Some(req.port.unwrap_or(manifest.port)),
+        WorkloadKind::Web | WorkloadKind::Service => Some(req.port.unwrap_or(manifest.port)),
         WorkloadKind::Worker => None,
     };
     let build_command = match req.build_command.as_deref().map(str::trim) {
@@ -80,28 +79,39 @@ async fn run(st: &AppState, id: &str) -> Result<()> {
     };
     let image = manifest.image.clone();
 
-    let mut env = std::collections::BTreeMap::new();
-    let mut statuses = Vec::new();
-    for service in &manifest.services {
-        let provisioned = services::provision(service.kind, &name, &st.cfg.services).await;
-        if let Provisioned::Ready { env: service_env, .. } = &provisioned {
-            env.extend(service_env.clone());
+    // The app runs where its database VMs are: the link between them is a local firewall rule.
+    let db_host = dbvm::host_of(st, &name).await?;
+    let host = {
+        let scheduler = st.scheduler.lock().await;
+        match db_host.as_deref().and_then(|h| scheduler.get(h)) {
+            Some(h) => Some(h.clone()),
+            None => scheduler.pick().cloned(),
         }
-        let status = provisioned.status();
-        db::upsert_service_instance(&st.db, &name, &status).await?;
-        statuses.push(status);
     }
-    db::set_deployment_services(&st.db, id, &statuses).await?;
-
-    let host = st
-        .scheduler
-        .lock()
-        .await
-        .pick()
-        .cloned()
-        .ok_or_else(|| Coded::err(error_code::NO_CAPACITY, "no host has free capacity"))?;
+    .ok_or_else(|| Coded::err(error_code::NO_CAPACITY, "no host has free capacity"))?;
     db::set_deployment_host(&st.db, id, &host.name).await?;
     let agent = host.agent_url.as_str();
+
+    // Each database VM is created once and then reused; the deploy waits until it is ready.
+    let detected: Vec<proto::ServiceKind> = manifest.services.iter().map(|s| s.kind).collect();
+    let mut env = std::collections::BTreeMap::new();
+    let mut statuses = Vec::new();
+    let mut links = Vec::new();
+    for kind in dbvm::wanted_kinds(st, &name, &detected).await? {
+        let provisioned = match dbvm::provision(st, &name, kind, &host, Some(id)).await {
+            Ok(p) => p,
+            Err(e) => {
+                let failed = proto::ServiceStatus { kind, ready: false, detail: format!("{e:#}") };
+                statuses.push(failed);
+                db::set_deployment_services(&st.db, id, &statuses).await?;
+                return Err(e);
+            }
+        };
+        env.extend(provisioned.env);
+        links.extend(provisioned.link);
+        statuses.push(provisioned.status);
+    }
+    db::set_deployment_services(&st.db, id, &statuses).await?;
 
     // ---- building (the current deployment keeps serving meanwhile)
     let artifact = match &build_command {
@@ -144,6 +154,10 @@ async fn run(st: &AppState, id: &str) -> Result<()> {
         start_command: Some(start_command),
         port,
         env,
+        durable: false,
+        volumes: vec![],
+        links,
+        index: None,
     };
     let vm = match hostagent::create_vm(&st.http, agent, &vm_req).await {
         Ok(vm) => vm,
@@ -251,8 +265,8 @@ async fn wait_healthy(st: &AppState, agent: &str, id: &str, kind: WorkloadKind, 
             Ok(r) => {
                 last = r.detail.clone();
                 match kind {
-                    WorkloadKind::Web if r.ready => return Ok(()),
-                    WorkloadKind::Web => {}
+                    WorkloadKind::Web | WorkloadKind::Service if r.ready => return Ok(()),
+                    WorkloadKind::Web | WorkloadKind::Service => {}
                     WorkloadKind::Worker if r.ready => match stable_since {
                         Some((since, restarts)) if restarts == r.app_restarts => {
                             if since.elapsed() >= st.cfg.worker_stable {

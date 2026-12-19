@@ -13,6 +13,8 @@ use tokio::net::TcpStream;
 use tokio::sync::{watch, Mutex};
 
 use crate::config::Config;
+use crate::specs;
+use crate::volumes::Volumes;
 
 /// Port of the guest agent (`ca-guest`) inside every VM.
 pub const GUEST_AGENT_PORT: u16 = 9000;
@@ -22,16 +24,112 @@ const BUILD_LOG_LINES: usize = 1000;
 pub struct VmEntry {
     pub info: VmInfo,
     pub vm: RunningVm,
+    /// What it was created with (booted again from this if it is durable).
+    pub req: CreateVmRequest,
+    /// Firewall exceptions this VM opened to other VMs.
+    pub links: Vec<ActiveLink>,
+    pub started: Instant,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActiveLink {
+    pub target: String,
+    pub from_tap: String,
+    pub to_tap: String,
+    pub port: u16,
+}
+
+/// A durable VM that is not running now: it exited, or the host agent just started. It keeps
+/// its network index and volumes; the supervisor boots it again at `retry_at`.
+pub struct DownVm {
+    pub info: VmInfo,
+    pub req: CreateVmRequest,
+    /// Boots in a row that ended (or failed) within [`STABLE_AFTER`]; drives the backoff.
+    pub failures: u32,
+    pub retry_at: Instant,
+    pub last_error: Option<String>,
+}
+
+/// A durable VM that ran this long counts as stable again (its backoff starts over).
+const STABLE_AFTER: Duration = Duration::from_secs(60);
+const SUPERVISE_EVERY: Duration = Duration::from_secs(2);
+
+/// Wait before booting a durable VM again: 0 s, 2 s, 4 s, ... at most 2 min.
+pub fn restart_backoff(failures: u32) -> Duration {
+    if failures == 0 {
+        return Duration::ZERO;
+    }
+    Duration::from_secs((2u64 << failures.min(10).saturating_sub(1)).min(120))
 }
 
 #[derive(Default)]
 pub struct Inner {
     pub vms: HashMap<String, VmEntry>,
-    /// Network indexes (1..=254) in use, including VMs that are still booting and builds.
+    /// Durable VMs that are down and will be booted again.
+    pub down: HashMap<String, DownVm>,
+    /// Network indexes (1..=254) in use, including VMs that are still booting, durable VMs that
+    /// are down, and builds.
     pub used_indexes: HashSet<u8>,
     /// IDs of VMs that are booting and of builds that are running, so the same ID can't be
     /// used twice at once.
     pub booting: HashSet<String>,
+    /// Volume id -> the VM it is attached to (also while that VM boots or is down).
+    pub volumes_in_use: HashMap<String, String>,
+}
+
+impl Inner {
+    fn exists(&self, id: &str) -> bool {
+        self.vms.contains_key(id) || self.down.contains_key(id) || self.booting.contains(id)
+    }
+
+    /// The tap device of a VM that exists (running or down).
+    fn tap_of(&self, id: &str) -> Option<String> {
+        self.vms
+            .get(id)
+            .map(|e| e.info.tap.clone())
+            .or_else(|| self.down.get(id).map(|d| d.info.tap.clone()))
+    }
+
+    /// Links other VMs asked for to `id` that are not in place (it was removed and is back,
+    /// e.g. a database VM created again by the control plane's repair). Added to those VMs;
+    /// the caller allows them in the firewall.
+    fn adopt_inbound(&mut self, id: &str, to_tap: &str) -> Vec<ActiveLink> {
+        let mut added = Vec::new();
+        for (other_id, other) in self.vms.iter_mut() {
+            if other_id == id {
+                continue;
+            }
+            for want in other.req.links.iter().filter(|l| l.vm == id) {
+                let present = other.links.iter().any(|l| l.target == id && l.port == want.port);
+                if !present {
+                    let link = ActiveLink {
+                        target: id.to_string(),
+                        from_tap: other.info.tap.clone(),
+                        to_tap: to_tap.to_string(),
+                        port: want.port,
+                    };
+                    other.links.push(link.clone());
+                    added.push(link);
+                }
+            }
+        }
+        added
+    }
+
+    fn free(&mut self, index: u8, volumes: &[String]) {
+        self.used_indexes.remove(&index);
+        for v in volumes {
+            self.volumes_in_use.remove(v);
+        }
+    }
+}
+
+/// Why a VM could not be reserved.
+#[derive(Debug, PartialEq, Eq)]
+pub enum ReserveError {
+    Exists(String),
+    NoCapacity,
+    VolumeBusy(String),
 }
 
 /// Result of a running build, shared with every request waiting for it.
@@ -44,14 +142,17 @@ pub struct AppState {
     /// Builds in progress. A second `POST /builds` with the same id (a control plane that
     /// restarted mid-build) waits for the running one instead of failing.
     pub builds: Arc<Mutex<HashMap<String, BuildWatch>>>,
+    pub volumes: Volumes,
 }
 
 impl AppState {
     pub fn new(cfg: Config) -> Self {
+        let volumes = Volumes::new(cfg.volumes_dir.clone());
         Self {
             cfg: Arc::new(cfg),
             inner: Arc::new(Mutex::new(Inner::default())),
             builds: Arc::default(),
+            volumes,
         }
     }
 
@@ -95,37 +196,107 @@ impl AppState {
         names
     }
 
-    /// Takes a free network index for `id`. Err(None): no free slot; Err(Some(_)): id in use.
-    pub async fn reserve(&self, id: &str) -> std::result::Result<u8, Option<String>> {
+    /// Takes a network index for `id` (`preferred` if it is free) and its volumes.
+    pub async fn reserve(&self, id: &str, preferred: Option<u8>, volumes: &[String]) -> std::result::Result<u8, ReserveError> {
         let mut inner = self.inner.lock().await;
-        if inner.vms.contains_key(id) || inner.booting.contains(id) {
-            return Err(Some(format!("VM or build {id} already exists")));
+        if inner.exists(id) {
+            return Err(ReserveError::Exists(format!("VM or build {id} already exists")));
         }
-        let index = (1..=254u8).find(|i| !inner.used_indexes.contains(i)).ok_or(None)?;
+        if let Some((v, owner)) = volumes.iter().find_map(|v| inner.volumes_in_use.get(v).map(|o| (v, o))) {
+            return Err(ReserveError::VolumeBusy(format!("volume {v} is attached to VM {owner}")));
+        }
+        let index = preferred
+            .filter(|i| (1..=254).contains(i) && !inner.used_indexes.contains(i))
+            .or_else(|| (1..=254u8).find(|i| !inner.used_indexes.contains(i)))
+            .ok_or(ReserveError::NoCapacity)?;
         inner.used_indexes.insert(index);
         inner.booting.insert(id.to_string());
+        for v in volumes {
+            inner.volumes_in_use.insert(v.clone(), id.to_string());
+        }
         Ok(index)
     }
 
-    /// Ends a reservation. `entry`: the VM that now holds the index; None frees the index.
+    /// Ends a reservation. `entry`: the VM that now holds the index; None frees the index and
+    /// the volumes.
     pub async fn release(&self, id: &str, index: u8, entry: Option<VmEntry>) {
         let mut inner = self.inner.lock().await;
         inner.booting.remove(id);
         match entry {
             Some(entry) => {
+                let inbound = inner.adopt_inbound(id, &entry.info.tap);
                 inner.vms.insert(id.to_string(), entry);
+                drop(inner);
+                allow(&inbound).await;
             }
             None => {
-                inner.used_indexes.remove(&index);
+                let volumes: Vec<String> = inner
+                    .volumes_in_use
+                    .iter()
+                    .filter(|(_, owner)| owner.as_str() == id)
+                    .map(|(v, _)| v.clone())
+                    .collect();
+                inner.free(index, &volumes);
             }
         }
     }
 
-    /// Tap device, rootfs (a copy of the image, or the build artifact moved in place), bake, boot.
-    /// On error the caller releases the index.
+    /// Tap device, links, rootfs (a copy of the image, or the build artifact moved in place),
+    /// bake, boot. On error the caller releases the index; links made here are revoked.
     pub async fn boot(&self, req: &CreateVmRequest, index: u8) -> Result<VmEntry> {
-        let cfg = &self.cfg;
         let tap = TapConfig::for_index(index);
+
+        let mut drives = Vec::new();
+        let mut uuids = Vec::new();
+        for m in &req.volumes {
+            let vol = self
+                .volumes
+                .get(&m.volume)
+                .await?
+                .with_context(|| format!("volume {} does not exist (create it with POST /volumes)", m.volume))?;
+            drives.push(PathBuf::from(&vol.path));
+            uuids.push(vol.uuid);
+        }
+        let mounts: Vec<builder::Mount> = req
+            .volumes
+            .iter()
+            .zip(&uuids)
+            .map(|(m, uuid)| builder::Mount { uuid, path: &m.mount })
+            .collect();
+
+        let links = {
+            let inner = self.inner.lock().await;
+            req.links
+                .iter()
+                .map(|l| {
+                    let to_tap = inner
+                        .tap_of(&l.vm)
+                        .with_context(|| format!("link target VM {} does not exist on this host", l.vm))?;
+                    Ok(ActiveLink { target: l.vm.clone(), from_tap: tap.tap_name.clone(), to_tap, port: l.port })
+                })
+                .collect::<Result<Vec<_>>>()?
+        };
+        for l in &links {
+            network::allow_link(&l.from_tap, &l.to_tap, l.port).await?;
+        }
+        match self.boot_vm(req, index, &tap, drives, &mounts).await {
+            Ok((info, vm)) => Ok(VmEntry { info, vm, req: req.clone(), links, started: Instant::now() }),
+            Err(e) => {
+                revoke(&links).await;
+                Err(e)
+            }
+        }
+    }
+
+    async fn boot_vm(
+        &self,
+        req: &CreateVmRequest,
+        index: u8,
+        tap: &TapConfig,
+        drives: Vec<PathBuf>,
+        mounts: &[builder::Mount<'_>],
+    ) -> Result<(VmInfo, RunningVm)> {
+        let cfg = &self.cfg;
         let work_dir = cfg.work_dir.join(&req.id);
         let _ = tokio::fs::remove_dir_all(&work_dir).await;
         tokio::fs::create_dir_all(&work_dir).await?;
@@ -141,11 +312,11 @@ impl AppState {
             None => Some(self.image_path(req.image.as_deref()).map_err(anyhow::Error::msg)?),
         };
 
-        network::create_tap(&tap).await?;
+        network::create_tap(tap).await?;
 
         let gateway = tap.host_ip.to_string();
         let port = match req.kind {
-            WorkloadKind::Web => req.port,
+            WorkloadKind::Web | WorkloadKind::Service => req.port,
             WorkloadKind::Worker => None,
         };
         let env: BTreeMap<String, String> = req
@@ -164,6 +335,7 @@ impl AppState {
             gateway: tap.host_ip,
             nameserver: &cfg.nameserver,
             guest_agent_bin: cfg.guest_agent_bin.as_deref(),
+            mounts,
         })
         .await?;
 
@@ -179,6 +351,7 @@ impl AppState {
                 tap_name: tap.tap_name.clone(),
                 guest_mac: tap.guest_mac.clone(),
             }),
+            drives,
         })
         .await?;
 
@@ -186,16 +359,227 @@ impl AppState {
             id: req.id.clone(),
             kind: req.kind,
             index,
-            tap: tap.tap_name,
+            tap: tap.tap_name.clone(),
             host_ip: gateway,
             guest_ip: tap.guest_ip.to_string(),
-            guest_mac: tap.guest_mac,
+            guest_mac: tap.guest_mac.clone(),
             port,
             pid: vm.pid(),
             state: "running".into(),
             work_dir: work_dir.to_string_lossy().into_owned(),
+            durable: req.durable,
+            volumes: req.volumes.iter().map(|m| m.volume.clone()).collect(),
+            restarts: 0,
         };
-        Ok(VmEntry { info, vm })
+        Ok((info, vm))
+    }
+
+    /// Removes a VM (running or down): its links (also other VMs' links to it), the VM (a
+    /// durable one gets [`Config::stop_grace`] to shut down), its tap, work dir and saved spec.
+    /// Its volumes are kept. Err(true): no such VM; Err(false): it is booting right now.
+    pub async fn remove_vm(&self, id: &str) -> std::result::Result<(), bool> {
+        let (info, entry, mut links) = {
+            let mut inner = self.inner.lock().await;
+            if inner.booting.contains(id) {
+                return Err(false);
+            }
+            let (info, entry) = if let Some(e) = inner.vms.remove(id) {
+                (e.info.clone(), Some(e))
+            } else if let Some(d) = inner.down.remove(id) {
+                (d.info, None)
+            } else {
+                return Err(true);
+            };
+            inner.free(info.index, &info.volumes);
+            // Other VMs' links to this one go too: its index (and tap) may be reused.
+            let mut inbound = Vec::new();
+            for other in inner.vms.values_mut() {
+                other.links.retain(|l| {
+                    let to_it = l.target == id;
+                    if to_it {
+                        inbound.push(l.clone());
+                    }
+                    !to_it
+                });
+            }
+            (info, entry, inbound)
+        };
+        if let Some(e) = &entry {
+            links.extend(e.links.iter().cloned());
+        }
+        revoke(&links).await;
+        if let Some(e) = entry {
+            if info.durable {
+                let _ = e.vm.stop(self.cfg.stop_grace).await;
+            } else {
+                let _ = e.vm.shutdown().await;
+            }
+        }
+        if let Err(e) = network::delete_tap(&info.tap).await {
+            tracing::debug!(tap = %info.tap, error = %e, "tap already gone");
+        }
+        let _ = tokio::fs::remove_dir_all(&info.work_dir).await;
+        if info.durable {
+            specs::remove(&self.cfg.specs_dir, id).await;
+        }
+        tracing::info!(id, "VM removed");
+        Ok(())
+    }
+
+    /// On start: every saved durable VM is put back, down, with its index and volumes; the
+    /// supervisor boots them.
+    pub async fn restore_durable(&self) -> Result<usize> {
+        let specs = specs::load_all(&self.cfg.specs_dir).await?;
+        let mut inner = self.inner.lock().await;
+        let mut restored = 0;
+        for spec in specs {
+            let id = spec.req.id.clone();
+            if inner.exists(&id) || inner.used_indexes.contains(&spec.index) {
+                tracing::error!(id, index = spec.index, "two saved VMs share an id or index; skipping this one");
+                continue;
+            }
+            let tap = TapConfig::for_index(spec.index);
+            let info = VmInfo {
+                id: id.clone(),
+                kind: spec.req.kind,
+                index: spec.index,
+                tap: tap.tap_name,
+                host_ip: tap.host_ip.to_string(),
+                guest_ip: tap.guest_ip.to_string(),
+                guest_mac: tap.guest_mac,
+                port: spec.req.port,
+                pid: None,
+                state: "restarting".into(),
+                work_dir: self.cfg.work_dir.join(&id).to_string_lossy().into_owned(),
+                durable: true,
+                volumes: spec.req.volumes.iter().map(|m| m.volume.clone()).collect(),
+                restarts: spec.restarts,
+            };
+            inner.used_indexes.insert(spec.index);
+            for v in &info.volumes {
+                inner.volumes_in_use.insert(v.clone(), id.clone());
+            }
+            inner.down.insert(
+                id,
+                DownVm { info, req: spec.req, failures: 0, retry_at: Instant::now(), last_error: None },
+            );
+            restored += 1;
+        }
+        Ok(restored)
+    }
+
+    /// Saves a durable VM's spec, so it survives a host agent restart.
+    pub async fn save_spec(&self, info: &VmInfo, req: &CreateVmRequest) -> Result<()> {
+        let spec = specs::SavedSpec { req: req.clone(), index: info.index, restarts: info.restarts };
+        specs::save(&self.cfg.specs_dir, &spec).await
+    }
+
+    /// Every [`SUPERVISE_EVERY`]: durable VMs that exited are marked down, and down VMs whose
+    /// time has come are booted again (on the same index, with the same volumes).
+    pub fn spawn_supervisor(&self) -> tokio::task::JoinHandle<()> {
+        let st = self.clone();
+        tokio::spawn(async move {
+            loop {
+                st.supervise_once().await;
+                tokio::time::sleep(SUPERVISE_EVERY).await;
+            }
+        })
+    }
+
+    async fn supervise_once(&self) {
+        let (stopped, due) = {
+            let mut inner = self.inner.lock().await;
+            let exited: Vec<String> = inner
+                .vms
+                .iter_mut()
+                .filter(|(_, e)| e.req.durable)
+                .filter_map(|(id, e)| e.vm.has_exited().then(|| id.clone()))
+                .collect();
+            let mut stopped = Vec::new();
+            for id in exited {
+                let e = inner.vms.remove(&id).expect("listed above");
+                let failures = if e.started.elapsed() < STABLE_AFTER { 1 } else { 0 };
+                let mut info = e.info.clone();
+                info.state = "restarting".into();
+                info.pid = None;
+                tracing::warn!(id, ran_secs = e.started.elapsed().as_secs(), "durable VM exited; booting it again");
+                inner.down.insert(
+                    id.clone(),
+                    DownVm {
+                        info,
+                        req: e.req.clone(),
+                        failures,
+                        retry_at: Instant::now() + restart_backoff(failures),
+                        last_error: Some("the VM exited".into()),
+                    },
+                );
+                stopped.push(e);
+            }
+            let now = Instant::now();
+            let due: Vec<String> = inner
+                .down
+                .iter()
+                .filter(|(id, d)| d.retry_at <= now && !inner.booting.contains(*id))
+                .map(|(id, _)| id.clone())
+                .collect();
+            for id in &due {
+                inner.booting.insert(id.clone());
+            }
+            (stopped, due)
+        };
+        for e in stopped {
+            // Its outbound links stay valid (same tap after the reboot); only the process goes.
+            let _ = e.vm.shutdown().await;
+        }
+        for id in due {
+            let st = self.clone();
+            tokio::spawn(async move { st.reboot_durable(&id).await });
+        }
+    }
+
+    async fn reboot_durable(&self, id: &str) {
+        let Some((req, info)) = ({
+            let inner = self.inner.lock().await;
+            inner.down.get(id).map(|d| (d.req.clone(), d.info.clone()))
+        }) else {
+            self.inner.lock().await.booting.remove(id);
+            return;
+        };
+        let result = self.boot(&req, info.index).await;
+        let mut inner = self.inner.lock().await;
+        inner.booting.remove(id);
+        if !inner.down.contains_key(id) {
+            // Deleted while booting: don't keep a VM nobody wants.
+            drop(inner);
+            if let Ok(entry) = result {
+                revoke(&entry.links).await;
+                let _ = entry.vm.stop(self.cfg.stop_grace).await;
+            }
+            return;
+        }
+        match result {
+            Ok(mut entry) => {
+                inner.down.remove(id);
+                entry.info.restarts = info.restarts + 1;
+                tracing::info!(id, ip = %entry.info.guest_ip, restarts = entry.info.restarts, "durable VM booted again");
+                let saved = (entry.info.clone(), entry.req.clone());
+                let inbound = inner.adopt_inbound(id, &entry.info.tap);
+                inner.vms.insert(id.to_string(), entry);
+                drop(inner);
+                allow(&inbound).await;
+                if let Err(e) = self.save_spec(&saved.0, &saved.1).await {
+                    tracing::warn!(id, error = %format!("{e:#}"), "could not update the saved spec");
+                }
+            }
+            Err(e) => {
+                let msg = format!("{e:#}");
+                let d = inner.down.get_mut(id).expect("checked above");
+                d.failures += 1;
+                d.retry_at = Instant::now() + restart_backoff(d.failures);
+                tracing::error!(id, failures = d.failures, retry_in_secs = restart_backoff(d.failures).as_secs(), error = %msg, "could not boot durable VM");
+                d.last_error = Some(msg);
+            }
+        }
     }
 
     /// Runs a build VM to completion. A failing build command is `Ok` with `ok: false`;
@@ -273,6 +657,7 @@ impl AppState {
                 tap_name: tap.tap_name.clone(),
                 guest_mac: tap.guest_mac.clone(),
             }),
+            drives: vec![],
         })
         .await?;
         tracing::info!(id = %req.id, command = %req.command, "build VM started");
@@ -285,29 +670,37 @@ impl AppState {
         Ok(BuildOutcome::from_output(finished, req.timeout_secs, output, &console))
     }
 
-    /// Kill the VM, remove its tap device and its files.
-    pub async fn destroy(&self, entry: VmEntry) {
-        let VmEntry { info, vm } = entry;
-        let _ = vm.shutdown().await;
-        if let Err(e) = network::delete_tap(&info.tap).await {
-            tracing::warn!(tap = %info.tap, error = %e, "could not delete tap");
-        }
-        let _ = tokio::fs::remove_dir_all(&info.work_dir).await;
-        tracing::info!(id = %info.id, "VM destroyed");
-    }
-
+    /// Stops every VM on shutdown. Durable VMs shut down cleanly and keep their saved spec, so
+    /// they come back when the host agent starts again; the others are gone for good.
     pub async fn shutdown_all(&self) {
         let entries: Vec<VmEntry> = {
             let mut inner = self.inner.lock().await;
             inner.used_indexes.clear();
+            inner.volumes_in_use.clear();
+            inner.down.clear();
             inner.vms.drain().map(|(_, e)| e).collect()
         };
-        for entry in entries {
-            self.destroy(entry).await;
+        let mut tasks = tokio::task::JoinSet::new();
+        for e in entries {
+            let grace = self.cfg.stop_grace;
+            tasks.spawn(async move {
+                revoke(&e.links).await;
+                let tap = e.info.tap.clone();
+                if e.req.durable {
+                    let _ = e.vm.stop(grace).await;
+                } else {
+                    let _ = e.vm.shutdown().await;
+                    let _ = tokio::fs::remove_dir_all(&e.info.work_dir).await;
+                }
+                let _ = network::delete_tap(&tap).await;
+            });
         }
+        while tasks.join_next().await.is_some() {}
     }
 
-    /// Removes what a crash may have left: half-written artifacts and build work dirs.
+    /// Removes what a crash may have left: half-written artifacts, build work dirs, and work dirs
+    /// of VMs that no longer exist (VMs don't survive a host agent restart, except durable
+    /// ones, which have a saved spec). Volumes are never touched.
     pub async fn clean_leftovers(&self) {
         for (dir, suffix) in [(&self.cfg.artifacts_dir, ".ext4.partial"), (&self.cfg.work_dir, ".build")] {
             let Ok(mut entries) = tokio::fs::read_dir(dir).await else { continue };
@@ -320,6 +713,34 @@ impl AppState {
                 }
             }
         }
+        let keep: HashSet<String> = match specs::load_all(&self.cfg.specs_dir).await {
+            Ok(specs) => specs.into_iter().map(|s| s.req.id).collect(),
+            Err(_) => return, // don't guess which work dirs belong to durable VMs
+        };
+        let Ok(mut entries) = tokio::fs::read_dir(&self.cfg.work_dir).await else { return };
+        while let Ok(Some(e)) = entries.next_entry().await {
+            let name = e.file_name().to_string_lossy().into_owned();
+            if e.path().is_dir() && !keep.contains(&name) {
+                let _ = tokio::fs::remove_dir_all(e.path()).await;
+                tracing::info!(vm = name, "removed the work dir of a VM that no longer exists");
+            }
+        }
+    }
+}
+
+async fn allow(links: &[ActiveLink]) {
+    for l in links {
+        if let Err(e) = network::allow_link(&l.from_tap, &l.to_tap, l.port).await {
+            tracing::warn!(from = %l.from_tap, to = %l.to_tap, port = l.port, error = %format!("{e:#}"), "could not restore a link");
+        } else {
+            tracing::info!(from = %l.from_tap, to = %l.to_tap, port = l.port, target = %l.target, "link restored");
+        }
+    }
+}
+
+async fn revoke(links: &[ActiveLink]) {
+    for l in links {
+        let _ = network::revoke_link(&l.from_tap, &l.to_tap, l.port).await;
     }
 }
 
@@ -463,6 +884,47 @@ mod tests {
         assert!(!never_ran.ok);
         assert!(never_ran.error.unwrap().contains("before the build reported a result"));
         assert_eq!(never_ran.log, vec!["Kernel panic"]);
+    }
+
+    #[test]
+    fn durable_vms_back_off_when_they_keep_failing() {
+        let secs: Vec<u64> = (0..9).map(|n| restart_backoff(n).as_secs()).collect();
+        assert_eq!(secs, vec![0, 2, 4, 8, 16, 32, 64, 120, 120]);
+    }
+
+    fn test_state() -> AppState {
+        let dir = std::env::temp_dir();
+        AppState::new(Config {
+            listen: "127.0.0.1:0".into(),
+            firecracker_bin: dir.clone(),
+            kernel: dir.clone(),
+            base_rootfs: dir.clone(),
+            work_dir: dir.join("ca-test-vms"),
+            images_dir: dir.join("ca-test-images"),
+            artifacts_dir: dir.join("ca-test-artifacts"),
+            volumes_dir: dir.join("ca-test-volumes"),
+            specs_dir: dir.join("ca-test-specs"),
+            stop_grace: Duration::from_secs(1),
+            guest_agent_bin: None,
+            boot_args: String::new(),
+            nameserver: "1.1.1.1".into(),
+            protected_ports: vec![],
+        })
+    }
+
+    #[tokio::test]
+    async fn reserve_honours_the_preferred_index_and_attached_volumes() {
+        let st = test_state();
+        let vol = vec!["shop-postgres".to_string()];
+        assert_eq!(st.reserve("shop-postgres", Some(7), &vol).await, Ok(7), "the old IP is kept");
+        assert_eq!(st.reserve("app-1", Some(7), &[]).await, Ok(1), "index 7 is taken: the first free one");
+        assert!(matches!(st.reserve("other", None, &vol).await, Err(ReserveError::VolumeBusy(_))));
+        assert!(matches!(st.reserve("app-1", None, &[]).await, Err(ReserveError::Exists(_))));
+
+        // A failed boot gives the index and the volume back.
+        st.release("shop-postgres", 7, None).await;
+        assert_eq!(st.reserve("again", None, &vol).await, Ok(2));
+        assert_eq!(st.reserve("next", Some(7), &[]).await, Ok(7));
     }
 
     #[test]

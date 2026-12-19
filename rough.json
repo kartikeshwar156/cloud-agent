@@ -1,9 +1,1 @@
-{"id":"web-1797541750728","kind":"web","index":2,"tap":"fc-tap2","host_ip":"172.16.2.1","guest_ip":"172.16.2.2","guest_mac":"06:00:AC:10:02:02","port":3000,"pid":482792,"state":"running","work_dir":"/var/lib/cloud-agent/vms/web-1797541750728"}
-
-{"id":"api-1797546990997","kind":"web","index":3,"tap":"fc-tap3","host_ip":"172.16.3.1","guest_ip":"172.16.3.2","guest_mac":"06:00:AC:10:03:02","port":8000,"pid":494996,"state":"running","work_dir":"/var/lib/cloud-agent/vms/api-1797546990997"}
-
-{"id":"jobs-1797544840081","kind":"worker","index":4,"tap":"fc-tap4","host_ip":"172.16.4.1","guest_ip":"172.16.4.2","guest_mac":"06:00:AC:10:04:02","port":null,"pid":490095,"state":"running","work_dir":"/var/lib/cloud-agent/vms/jobs-1797544840081"}
-
-{"id":"jobs-1797544949940","kind":"worker","index":5,"tap":"fc-tap5","host_ip":"172.16.5.1","guest_ip":"172.16.5.2","guest_mac":"06:00:AC:10:05:02","port":null,"pid":490474,"state":"running","work_dir":"/var/lib/cloud-agent/vms/jobs-1797544949940"}
-
-{"id":"hello-1797546673725","kind":"web","index":7,"tap":"fc-tap7","host_ip":"172.16.7.1","guest_ip":"172.16.7.2","guest_mac":"06:00:AC:10:07:02","port":8000,"pid":493989,"state":"running","work_dir":"/var/lib/cloud-agent/vms/hello-1797546673725"}
+curl -s http://$APP_IP:8000/vector; echo

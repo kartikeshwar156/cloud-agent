@@ -1,7 +1,10 @@
 //! Client for a host agent's HTTP API (`crates/hostagent`).
 
 use anyhow::{Context, Result};
-use proto::{error_code, BuildRequest, BuildResult, CreateVmRequest, LogsResponse, ReadyResponse, VmInfo};
+use proto::{
+    error_code, BuildRequest, BuildResult, CreateVmRequest, LogsResponse, ReadyResponse, VmInfo, VolumeInfo,
+    VolumeRequest,
+};
 use reqwest::{Response, StatusCode};
 use serde::de::DeserializeOwned;
 
@@ -62,6 +65,43 @@ pub async fn delete_vm(http: &reqwest::Client, agent_url: &str, id: &str) -> Res
         return Err(agent_error(resp).await.context(format!("stopping VM {id}")));
     }
     Ok(())
+}
+
+/// None: the host agent has no such VM.
+pub async fn get_vm(http: &reqwest::Client, agent_url: &str, id: &str) -> Result<Option<VmInfo>> {
+    let resp = http
+        .get(format!("{agent_url}/vms/{id}"))
+        .send()
+        .await
+        .with_context(|| format!("calling the host agent at {agent_url}"))?;
+    if resp.status() == StatusCode::NOT_FOUND {
+        return Ok(None);
+    }
+    json(resp).await.map(Some)
+}
+
+/// Creates a volume, or returns the existing one.
+pub async fn create_volume(http: &reqwest::Client, agent_url: &str, req: &VolumeRequest) -> Result<VolumeInfo> {
+    let resp = http
+        .post(format!("{agent_url}/volumes"))
+        .json(req)
+        .send()
+        .await
+        .with_context(|| format!("calling the host agent at {agent_url}"))?;
+    json(resp).await
+}
+
+/// Deletes a volume and its data. Succeeds if it is gone afterwards.
+pub async fn delete_volume(http: &reqwest::Client, agent_url: &str, id: &str) -> Result<()> {
+    let resp = http
+        .delete(format!("{agent_url}/volumes/{id}"))
+        .send()
+        .await
+        .with_context(|| format!("calling the host agent at {agent_url}"))?;
+    if resp.status().is_success() || resp.status() == StatusCode::NOT_FOUND {
+        return Ok(());
+    }
+    Err(agent_error(resp).await.context(format!("deleting volume {id}")))
 }
 
 pub async fn list_vms(http: &reqwest::Client, agent_url: &str) -> Result<Vec<VmInfo>> {

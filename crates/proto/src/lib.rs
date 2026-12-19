@@ -20,13 +20,22 @@ pub enum WorkloadKind {
     Web,
     /// Background process, no port. Healthy when `ca-app` stays up without restarting.
     Worker,
+    /// A project's database (or other service): listens on `port` for the project's own app
+    /// VMs only (see [`CreateVmRequest::links`]), gets no URL. Healthy when the port accepts
+    /// connections and the image's start script has written [`SERVICE_READY_FILE`].
+    Service,
 }
+
+/// A service image's start script creates this file inside the VM once it accepts clients
+/// (e.g. Postgres has created the database and the user). The guest agent reports it.
+pub const SERVICE_READY_FILE: &str = "/run/ca-ready";
 
 impl WorkloadKind {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Web => "web",
             Self::Worker => "worker",
+            Self::Service => "service",
         }
     }
 
@@ -34,6 +43,7 @@ impl WorkloadKind {
         match s {
             "web" => Some(Self::Web),
             "worker" => Some(Self::Worker),
+            "service" => Some(Self::Service),
             _ => None,
         }
     }
@@ -68,6 +78,65 @@ pub struct CreateVmRequest {
     pub port: Option<u16>,
     #[serde(default)]
     pub env: BTreeMap<String, String>,
+    /// For databases. The host agent saves the spec and keeps the VM: it boots it again when
+    /// it exits and when the host agent starts, always with the same network index (so the
+    /// same IP), and stops it gracefully. Removed only by `DELETE /vms/{id}`.
+    #[serde(default)]
+    pub durable: bool,
+    /// Volumes (made with `POST /volumes`) to attach and mount inside the VM. A volume is
+    /// attached to at most one VM at a time and outlives it.
+    #[serde(default)]
+    pub volumes: Vec<VolumeMount>,
+    /// VMs this one may open TCP connections to (an app to its database). All other traffic
+    /// between VMs is blocked. The rules go away with either VM.
+    #[serde(default)]
+    pub links: Vec<VmLink>,
+    /// Network index (1..=254) to use if it is free; another one otherwise. Keeps a database
+    /// VM that had to be created again on its old IP.
+    #[serde(default)]
+    pub index: Option<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VolumeMount {
+    /// Volume id.
+    pub volume: String,
+    /// Absolute mount point inside the VM, e.g. `/var/lib/ca-data`.
+    pub mount: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VmLink {
+    /// The VM to connect to (it must exist on the same host).
+    pub vm: String,
+    pub port: u16,
+}
+
+/// `POST /volumes`: a persistent disk (sparse ext4 file on the host). Creating one that
+/// exists returns it unchanged.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VolumeRequest {
+    /// Same rules as a VM id.
+    pub id: String,
+    #[serde(default = "default_volume_mib")]
+    pub size_mib: u32,
+}
+
+fn default_volume_mib() -> u32 {
+    1024
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VolumeInfo {
+    pub id: String,
+    pub size_mib: u32,
+    /// Filesystem UUID; the VM mounts it by UUID.
+    pub uuid: String,
+    pub path: String,
+    /// The VM it is attached to now, if any.
+    #[serde(default)]
+    pub attached_to: Option<String>,
+    pub created_at_unix: u64,
 }
 
 fn default_vcpus() -> u8 {
@@ -150,8 +219,18 @@ pub struct VmInfo {
     pub guest_mac: String,
     pub port: Option<u16>,
     pub pid: Option<u32>,
+    /// `running`, `exited`, `paused`, or `restarting` (a durable VM that is down and will be
+    /// booted again).
     pub state: String,
     pub work_dir: String,
+    #[serde(default)]
+    pub durable: bool,
+    /// Attached volume ids.
+    #[serde(default)]
+    pub volumes: Vec<String>,
+    /// How often the host agent booted this durable VM again after it stopped.
+    #[serde(default)]
+    pub restarts: u32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -191,6 +270,37 @@ pub struct DeployRequest {
     pub vcpus: Option<u8>,
     #[serde(default)]
     pub mem_mib: Option<u32>,
+}
+
+/// A project's service as `GET /projects/{name}/services` shows it. Never contains a password.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ServiceInfo {
+    pub kind: ServiceKind,
+    /// `vm` (its own database VM) or `shared` (a role on the shared server).
+    pub mode: String,
+    pub ready: bool,
+    pub detail: String,
+    /// Added with `POST /projects/{name}/services`, not detected in the code.
+    pub requested: bool,
+    /// The database VM's id, host, address and state (`running`, `restarting`, `missing`, ...).
+    pub vm: Option<String>,
+    pub host: Option<String>,
+    pub address: Option<String>,
+    pub state: Option<String>,
+    pub image: Option<String>,
+    pub volume: Option<String>,
+    pub size_mib: Option<u32>,
+    /// Env var names the app gets.
+    pub env: Vec<String>,
+    /// The connection URL with the password masked, e.g. `postgres://app_shop:****@172.16.3.2:5432/app_shop`.
+    pub connection: Option<String>,
+}
+
+/// `POST /projects/{name}/services`: provision a service now, also one the analyzer did not
+/// detect (it is then provisioned on every deploy, too).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AddServiceRequest {
+    pub kind: ServiceKind,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -364,6 +474,8 @@ pub mod error_code {
     pub const NO_CAPACITY: &str = "no_capacity";
     /// The runtime image the app needs is not installed on the host (an operator fix).
     pub const IMAGE_MISSING: &str = "image_missing";
+    /// A database VM did not start or did not become ready.
+    pub const SERVICE_FAILED: &str = "service_failed";
     pub const VM_LOST: &str = "vm_lost";
     pub const DEPLOY_FAILED: &str = "deploy_failed";
     pub const INTERNAL: &str = "internal";

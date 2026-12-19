@@ -14,7 +14,10 @@ use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
-use proto::{BuildRequest, BuildResult, CreateVmRequest, LogsResponse, ReadyResponse, VmInfo, WorkloadKind};
+use proto::{
+    BuildRequest, BuildResult, CreateVmRequest, LogsResponse, ReadyResponse, VmInfo, VolumeInfo, VolumeRequest,
+    WorkloadKind,
+};
 use serde_json::{json, Value};
 use sqlx::{Connection, PgConnection};
 
@@ -41,6 +44,23 @@ struct Fake {
     artifacts: BTreeSet<String>,
     ready: ReadyMode,
     ready_calls: u32,
+    volumes: BTreeMap<String, VolumeInfo>,
+    /// Every successful POST /vms, in order: (id, request).
+    created: Vec<(String, CreateVmRequest)>,
+    /// Images that are "not installed": creating a VM from one fails with image_missing.
+    missing_images: BTreeSet<String>,
+    /// Database VMs never become ready.
+    services_never_ready: bool,
+}
+
+impl Fake {
+    fn creates_of(&self, id: &str) -> usize {
+        self.created.iter().filter(|(i, _)| i == id).count()
+    }
+
+    fn create_req(&self, id: &str) -> CreateVmRequest {
+        self.created.iter().rev().find(|(i, _)| i == id).map(|(_, r)| r.clone()).expect("created")
+    }
 }
 
 #[derive(Default, Clone, Copy)]
@@ -62,6 +82,9 @@ fn vm_info(id: &str, index: u8, port: Option<u16>) -> VmInfo {
     VmInfo {
         id: id.into(),
         kind: if port.is_some() { WorkloadKind::Web } else { WorkloadKind::Worker },
+        durable: false,
+        volumes: vec![],
+        restarts: 0,
         index,
         tap: format!("fc-tap{index}"),
         host_ip: format!("172.16.{index}.1"),
@@ -94,16 +117,47 @@ async fn spawn_fake_hostagent() -> (String, FakeState) {
                 if f.vms.contains_key(&req.id) {
                     return Err((StatusCode::CONFLICT, Json(json!({ "error": "exists" }))));
                 }
+                if let Some(image) = req.image.as_ref().filter(|i| f.missing_images.contains(*i)) {
+                    let body = json!({
+                        "error": format!("runtime image {image} is not installed on this host; build it with `sudo images/build-runtime.sh {image}`"),
+                        "code": "image_missing",
+                    });
+                    return Err((StatusCode::UNPROCESSABLE_ENTITY, Json(body)));
+                }
+                for m in &req.volumes {
+                    if !f.volumes.contains_key(&m.volume) {
+                        return Err((StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": format!("volume {} does not exist", m.volume) }))));
+                    }
+                }
+                for l in &req.links {
+                    if !f.vms.contains_key(&l.vm) {
+                        return Err((StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": format!("link target VM {} does not exist", l.vm) }))));
+                    }
+                }
                 if let Some(a) = &req.artifact {
                     if !f.artifacts.remove(a) {
                         let body = json!({ "error": format!("build artifact {a} does not exist"), "code": "artifact_missing" });
                         return Err((StatusCode::UNPROCESSABLE_ENTITY, Json(body)));
                     }
                 }
-                f.next_index += 1;
-                let port = if req.kind == WorkloadKind::Web { req.port } else { None };
-                let vm = vm_info(&req.id, f.next_index, port);
-                f.vms.insert(req.id, vm.clone());
+                let used: BTreeSet<u8> = f.vms.values().map(|v| v.index).collect();
+                let index = match req.index.filter(|i| !used.contains(i)) {
+                    Some(i) => i,
+                    None => {
+                        f.next_index += 1;
+                        while used.contains(&f.next_index) {
+                            f.next_index += 1;
+                        }
+                        f.next_index
+                    }
+                };
+                let port = if req.kind == WorkloadKind::Worker { None } else { req.port };
+                let mut vm = vm_info(&req.id, index, port);
+                vm.kind = req.kind;
+                vm.durable = req.durable;
+                vm.volumes = req.volumes.iter().map(|m| m.volume.clone()).collect();
+                f.vms.insert(req.id.clone(), vm.clone());
+                f.created.push((req.id.clone(), req));
                 Ok((StatusCode::CREATED, Json(vm)))
             }),
         )
@@ -137,6 +191,13 @@ async fn spawn_fake_hostagent() -> (String, FakeState) {
                 let Some(vm) = f.vms.get(&id).cloned() else { return Err(StatusCode::NOT_FOUND) };
                 f.ready_calls += 1;
                 let mut r = ReadyResponse { id, ready: true, exited: false, app_restarts: Some(0), detail: "ok".into() };
+                if vm.kind == WorkloadKind::Service {
+                    if f.services_never_ready {
+                        r.ready = false;
+                        r.detail = "port 5432 is open; the service is still starting".into();
+                    }
+                    return Ok(Json(r));
+                }
                 match f.ready {
                     ReadyMode::Ready => {}
                     ReadyMode::Never => {
@@ -154,11 +215,43 @@ async fn spawn_fake_hostagent() -> (String, FakeState) {
         )
         .route(
             "/vms/{id}",
-            axum::routing::delete(|State(f): State<FakeState>, Path(id): Path<String>| async move {
+            get(|State(f): State<FakeState>, Path(id): Path<String>| async move {
+                f.lock().unwrap().vms.get(&id).cloned().map(Json).ok_or(StatusCode::NOT_FOUND)
+            })
+            .delete(|State(f): State<FakeState>, Path(id): Path<String>| async move {
                 match f.lock().unwrap().vms.remove(&id) {
                     Some(_) => StatusCode::NO_CONTENT,
                     None => StatusCode::NOT_FOUND,
                 }
+            }),
+        )
+        .route(
+            "/volumes",
+            post(|State(f): State<FakeState>, Json(req): Json<VolumeRequest>| async move {
+                let mut f = f.lock().unwrap();
+                if let Some(v) = f.volumes.get(&req.id) {
+                    return (StatusCode::OK, Json(v.clone()));
+                }
+                let v = VolumeInfo {
+                    id: req.id.clone(),
+                    size_mib: req.size_mib,
+                    uuid: format!("uuid-{}", req.id),
+                    path: format!("/volumes/{}.ext4", req.id),
+                    attached_to: None,
+                    created_at_unix: 0,
+                };
+                f.volumes.insert(req.id, v.clone());
+                (StatusCode::CREATED, Json(v))
+            }),
+        )
+        .route(
+            "/volumes/{id}",
+            delete(|State(f): State<FakeState>, Path(id): Path<String>| async move {
+                let mut f = f.lock().unwrap();
+                if f.vms.values().any(|v| v.volumes.contains(&id)) {
+                    return StatusCode::CONFLICT;
+                }
+                if f.volumes.remove(&id).is_some() { StatusCode::NO_CONTENT } else { StatusCode::NOT_FOUND }
             }),
         )
         .route(
@@ -204,7 +297,16 @@ struct Harness {
     running: Running,
 }
 
+/// Shared services mode: the Phase 1 / 1.5 tests are about deploys, not databases (the shared
+/// Postgres is not configured, so services are only reported as pending). [`harness_vm`] gives
+/// every project its own database VMs, the default outside tests.
 fn config(db_url: &str, hostagent_url: &str, workers: usize) -> Config {
+    let mut cfg = config_vm(db_url, hostagent_url, workers);
+    cfg.services.mode = services::ServicesMode::Shared;
+    cfg
+}
+
+fn config_vm(db_url: &str, hostagent_url: &str, workers: usize) -> Config {
     Config {
         listen: "127.0.0.1:0".into(),
         hostagent_url: hostagent_url.into(),
@@ -218,6 +320,8 @@ fn config(db_url: &str, hostagent_url: &str, workers: usize) -> Config {
         health_timeout: Duration::from_secs(2),
         worker_stable: Duration::from_millis(300),
         build_timeout: Duration::from_secs(60),
+        service_timeout: Duration::from_secs(2),
+        secret_key: api::secrets::SecretKey::from_bytes([7; 32]),
     }
 }
 
@@ -234,6 +338,14 @@ async fn harness(workers: usize) -> Option<Harness> {
     let db_url = fresh_database().await?;
     let (fake_url, fake) = spawn_fake_hostagent().await;
     let (api, running) = serve(config(&db_url, &fake_url, workers)).await;
+    Some(Harness { api, http: reqwest::Client::new(), fake, fake_url, db_url, running })
+}
+
+/// Database VMs per project (`CA_SERVICES_MODE=vm`, the default).
+async fn harness_vm(workers: usize) -> Option<Harness> {
+    let db_url = fresh_database().await?;
+    let (fake_url, fake) = spawn_fake_hostagent().await;
+    let (api, running) = serve(config_vm(&db_url, &fake_url, workers)).await;
     Some(Harness { api, http: reqwest::Client::new(), fake, fake_url, db_url, running })
 }
 
@@ -297,8 +409,13 @@ impl Harness {
         self.get(&format!("/projects/{name}/logs?{query}")).await
     }
 
+    /// App VMs on the fake host (database VMs left out).
     fn vm_ids(&self) -> Vec<String> {
-        self.fake.lock().unwrap().vms.keys().cloned().collect()
+        self.fake.lock().unwrap().vms.values().filter(|v| !v.durable).map(|v| v.id.clone()).collect()
+    }
+
+    async fn delete(&self, path: &str) -> (StatusCode, Value) {
+        self.call(reqwest::Method::DELETE, path, None).await
     }
 }
 
@@ -708,4 +825,209 @@ async fn a_deploy_interrupted_while_building_builds_again_after_a_restart() {
     let d = h2.wait_settled("api", &id).await;
     assert_eq!(d["status"], "running", "{d}");
     assert_eq!(h2.fake.lock().unwrap().builds.len(), 1);
+}
+
+// ---------------------------------------------------------------- Phase 2: database VMs
+
+/// Password in a `postgres://user:password@host:port/db` URL.
+fn url_password(url: &str) -> String {
+    url.split("://").nth(1).unwrap().split('@').next().unwrap().split(':').nth(1).unwrap().to_string()
+}
+
+#[tokio::test]
+async fn each_project_gets_its_own_database_vm_with_a_stable_url() {
+    let Some(h) = harness_vm(1).await else { return };
+    h.create("shop", "python-fastapi-postgres").await;
+    let first = h.deploy("shop").await;
+    let d = h.wait_settled("shop", &first).await;
+    assert_eq!(d["status"], "running", "{d}");
+
+    let (pg, app, volume) = {
+        let f = h.fake.lock().unwrap();
+        (f.create_req("shop-postgres"), f.create_req(&first), f.volumes.get("shop-postgres").cloned())
+    };
+    // A durable service VM from the postgres18 image, with its own volume mounted for the data.
+    assert_eq!(pg.kind, WorkloadKind::Service);
+    assert!(pg.durable);
+    assert_eq!(pg.image.as_deref(), Some("postgres18"));
+    assert_eq!(pg.port, Some(5432));
+    assert_eq!(pg.start_command.as_deref(), Some("/usr/local/bin/ca-postgres"));
+    assert_eq!(pg.volumes, vec![proto::VolumeMount { volume: "shop-postgres".into(), mount: "/var/lib/ca-data".into() }]);
+    assert_eq!(volume.unwrap().size_mib, 1024);
+    assert_eq!(pg.env["CA_DB_NAME"], "app_shop");
+    let password = pg.env["CA_DB_PASSWORD"].clone();
+    assert_eq!(password.len(), 48, "24 random bytes, hex");
+
+    // The app gets the database VM's real address and a link through the firewall to it.
+    let url = app.env["DATABASE_URL"].clone();
+    assert_eq!(url, format!("postgres://app_shop:{password}@172.16.1.2:5432/app_shop"));
+    assert_eq!(app.links, vec![proto::VmLink { vm: "shop-postgres".into(), port: 5432 }]);
+    assert!(!app.durable && app.volumes.is_empty(), "the app VM stays disposable");
+
+    // The deployment says so (names only, never the password).
+    let svc = &d["services"][0];
+    assert_eq!((svc["kind"].as_str(), svc["ready"].as_bool()), (Some("postgres"), Some(true)));
+    let detail = svc["detail"].as_str().unwrap();
+    assert!(detail.contains("database VM shop-postgres at 172.16.1.2:5432"), "{detail}");
+    assert!(!d.to_string().contains(&password), "the password never shows up in the API");
+    let (_, ev) = h.logs("shop", "kind=deploy").await;
+    let ev = lines(&ev).join("\n");
+    assert!(ev.contains("postgres: created database VM shop-postgres at 172.16.1.2:5432"), "{ev}");
+
+    // A redeploy reuses the VM and the password: same DATABASE_URL, no second database VM.
+    let second = h.deploy("shop").await;
+    assert_eq!(h.wait_settled("shop", &second).await["status"], "running");
+    let f = h.fake.lock().unwrap();
+    assert_eq!(f.creates_of("shop-postgres"), 1);
+    assert_eq!(f.create_req(&second).env["DATABASE_URL"], url);
+    assert_eq!(h_vm_ids(&f), vec![second.clone(), "shop-postgres".to_string()], "the old app VM is gone, the database stays");
+}
+
+fn h_vm_ids(f: &Fake) -> Vec<String> {
+    f.vms.keys().cloned().collect()
+}
+
+#[tokio::test]
+async fn two_projects_get_separate_databases_and_links() {
+    let Some(h) = harness_vm(2).await else { return };
+    h.create("a", "python-fastapi-postgres").await;
+    h.create("b", "node-express-pg").await;
+    let (ia, ib) = (h.deploy("a").await, h.deploy("b").await);
+    assert_eq!(h.wait_settled("a", &ia).await["status"], "running");
+    assert_eq!(h.wait_settled("b", &ib).await["status"], "running");
+
+    let f = h.fake.lock().unwrap();
+    let (a, b) = (f.create_req(&ia), f.create_req(&ib));
+    assert_eq!(a.links, vec![proto::VmLink { vm: "a-postgres".into(), port: 5432 }]);
+    assert_eq!(b.links, vec![proto::VmLink { vm: "b-postgres".into(), port: 5432 }], "b may reach only its own database");
+    assert_ne!(url_password(&a.env["DATABASE_URL"]), url_password(&b.env["DATABASE_URL"]));
+    assert!(b.env["DATABASE_URL"].ends_with("/app_b"));
+}
+
+#[tokio::test]
+async fn reconcile_recreates_a_missing_database_vm_on_its_volume_and_ip() {
+    let Some(h) = harness_vm(1).await else { return };
+    h.create("shop", "python-fastapi-postgres").await;
+    let id = h.deploy("shop").await;
+    assert_eq!(h.wait_settled("shop", &id).await["status"], "running");
+    let before = h.fake.lock().unwrap().vms["shop-postgres"].clone();
+
+    // The host agent lost it (its saved spec is gone). Another VM takes the next free index.
+    h.fake.lock().unwrap().vms.remove("shop-postgres");
+    let (_, r) = h.post("/admin/reconcile", json!({})).await;
+    assert_eq!(r["repaired"], json!(["shop-postgres"]), "{r}");
+    assert_eq!(r["lost"], json!([]), "the app is not touched");
+    assert_eq!(r["unknown"], json!([]), "a database VM is not an unknown VM");
+
+    let f = h.fake.lock().unwrap();
+    let again = f.create_req("shop-postgres");
+    assert_eq!(f.creates_of("shop-postgres"), 2);
+    assert_eq!(again.index, Some(before.index), "asks for its old network index");
+    assert_eq!(f.vms["shop-postgres"].guest_ip, before.guest_ip, "same IP, so running apps keep working");
+    assert_eq!(again.volumes[0].volume, "shop-postgres", "the same volume: the data is still there");
+    assert_eq!(f.volumes.len(), 1);
+}
+
+#[tokio::test]
+async fn services_can_be_listed_added_and_removed_with_or_without_their_data() {
+    let Some(h) = harness_vm(1).await else { return };
+    h.create("shop", "python-fastapi-postgres").await;
+    let id = h.deploy("shop").await;
+    assert_eq!(h.wait_settled("shop", &id).await["status"], "running");
+
+    let (s, list) = h.get("/projects/shop/services").await;
+    assert_eq!(s, StatusCode::OK, "{list}");
+    let pg = &list[0];
+    assert_eq!(pg["kind"], "postgres");
+    assert_eq!(pg["mode"], "vm");
+    assert_eq!(pg["ready"], true);
+    assert_eq!(pg["vm"], "shop-postgres");
+    assert_eq!(pg["address"], "172.16.1.2:5432");
+    assert_eq!(pg["state"], "running");
+    assert_eq!(pg["connection"], "postgres://app_shop:****@172.16.1.2:5432/app_shop");
+    assert!(pg["env"].as_array().unwrap().iter().any(|e| e == "DATABASE_URL"));
+    assert!(!list.to_string().contains(&h.fake.lock().unwrap().create_req("shop-postgres").env["CA_DB_PASSWORD"]));
+
+    // Add a service the analyzer did not detect: a Valkey VM, and the next deploy links to it.
+    let (s, v) = h.post("/projects/shop/services", json!({ "kind": "redis" })).await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+    assert_eq!((v["vm"].as_str(), v["requested"].as_bool()), (Some("shop-valkey"), Some(true)));
+    assert_eq!(h.fake.lock().unwrap().create_req("shop-valkey").image.as_deref(), Some("valkey9"));
+    let id2 = h.deploy("shop").await;
+    assert_eq!(h.wait_settled("shop", &id2).await["status"], "running");
+    let app = h.fake.lock().unwrap().create_req(&id2);
+    assert!(app.env["REDIS_URL"].starts_with("redis://:"), "{:?}", app.env);
+    assert_eq!(app.links.len(), 2);
+
+    // Bad kinds and missing services are clear errors.
+    let (s, e) = h.get("/projects/shop/services/nosql").await;
+    assert_eq!((s, e["code"].as_str()), (StatusCode::BAD_REQUEST, Some("invalid_request")));
+    let (s, _) = h.get("/projects/shop/services/mysql").await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    let (s, logs) = h.get("/projects/shop/services/postgres/logs").await;
+    assert_eq!(s, StatusCode::OK, "{logs}");
+    assert_eq!(lines(&logs), vec!["console of shop-postgres"]);
+
+    // Removing a service without delete_data keeps its volume and password: it comes back with
+    // the same data and credentials.
+    let pw = h.fake.lock().unwrap().create_req("shop-valkey").env["CA_DB_PASSWORD"].clone();
+    let (s, _) = h.delete("/projects/shop/services/redis").await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+    assert!(!h.fake.lock().unwrap().vms.contains_key("shop-valkey"));
+    assert!(h.fake.lock().unwrap().volumes.contains_key("shop-valkey"), "data kept");
+    let (s, _) = h.post("/projects/shop/services", json!({ "kind": "redis" })).await;
+    assert_eq!(s, StatusCode::CREATED);
+    assert_eq!(h.fake.lock().unwrap().create_req("shop-valkey").env["CA_DB_PASSWORD"], pw, "same password");
+
+    // Deleting the project without delete_data stops the database VMs but keeps their volumes...
+    let (s, _) = h.delete("/projects/shop").await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+    {
+        let f = h.fake.lock().unwrap();
+        assert!(f.vms.is_empty(), "{:?}", f.vms.keys());
+        assert_eq!(f.volumes.keys().cloned().collect::<Vec<_>>(), vec!["shop-postgres", "shop-valkey"]);
+    }
+    // ...so the same project created again finds its data (same volume, new password).
+    h.create("shop", "python-fastapi-postgres").await;
+    let id3 = h.deploy("shop").await;
+    assert_eq!(h.wait_settled("shop", &id3).await["status"], "running");
+    assert_eq!(h.fake.lock().unwrap().create_req("shop-postgres").volumes[0].volume, "shop-postgres");
+
+    // With delete_data the volumes and passwords go too.
+    let (s, _) = h.delete("/projects/shop?delete_data=true").await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+    {
+        let f = h.fake.lock().unwrap();
+        assert!(f.vms.is_empty() && f.volumes.contains_key("shop-valkey"), "valkey was not re-added, its volume stays");
+        assert!(!f.volumes.contains_key("shop-postgres"));
+    }
+    let secrets: (i64,) = sqlx::query_as("SELECT count(*) FROM secrets WHERE scope = 'service:shop:postgres'")
+        .fetch_one(&h.running.state.db)
+        .await
+        .unwrap();
+    assert_eq!(secrets.0, 0);
+}
+
+#[tokio::test]
+async fn a_missing_database_image_or_a_database_that_never_starts_fails_the_deploy() {
+    let Some(h) = harness_vm(1).await else { return };
+    h.create("shop", "python-fastapi-postgres").await;
+    h.fake.lock().unwrap().missing_images.insert("postgres18".into());
+    let id = h.deploy("shop").await;
+    let d = h.wait_settled("shop", &id).await;
+    assert_eq!(d["status"], "failed");
+    assert_eq!(d["error_code"], "image_missing", "{d}");
+    assert!(d["error"].as_str().unwrap().contains("build-runtime.sh postgres18"), "{d}");
+    assert!(d["vm"].is_null(), "the app never boots without its database");
+    assert!(h.fake.lock().unwrap().builds.is_empty(), "nor is it built");
+
+    h.fake.lock().unwrap().missing_images.clear();
+    h.fake.lock().unwrap().services_never_ready = true;
+    let id = h.deploy("shop").await;
+    let d = h.wait_settled("shop", &id).await;
+    assert_eq!(d["error_code"], "service_failed", "{d}");
+    let err = d["error"].as_str().unwrap();
+    assert!(err.contains("database VM shop-postgres (postgres18) was not ready within 2s"), "{err}");
+    assert!(err.contains("console of shop-postgres"), "the console tail is in the error: {err}");
+    assert_eq!(d["services"][0]["ready"], false);
 }

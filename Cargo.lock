@@ -91,6 +91,7 @@ dependencies = [
  "axum",
  "proto",
  "reqwest",
+ "ring",
  "scheduler",
  "serde",
  "serde_json",

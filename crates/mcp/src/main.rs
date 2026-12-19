@@ -114,7 +114,7 @@ fn tools() -> Value {
         },
         {
             "name": "deploy",
-            "description": "Provision the services the project needs, install its dependencies in a build VM, boot it in a fresh microVM and wait for its health check; then it replaces the previous deployment (which keeps serving if this one fails). Waits up to 10 minutes and returns the deployment: status `running`, or `failed` with `error` and `error_code` (build_failed, health_check_failed, boot_failed, image_missing, no_start_command, ...).",
+            "description": "Provision the services the project needs, install its dependencies in a build VM, boot it in a fresh microVM and wait for its health check; then it replaces the previous deployment (which keeps serving if this one fails). Waits up to 10 minutes and returns the deployment: status `running`, or `failed` with `error` and `error_code` (build_failed, health_check_failed, boot_failed, image_missing, service_failed, no_start_command, ...).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -152,6 +152,45 @@ fn tools() -> Value {
                     "id": { "type": "string", "description": "a deployment id, e.g. from deploy" }
                 },
                 "required": ["name"]
+            }
+        },
+        {
+            "name": "list_services",
+            "description": "The project's databases. Each runs in its own microVM with its own volume (data survives redeploys and restarts); only the project's app VMs can reach it. Shows VM, address, state, the env var names the app gets (DATABASE_URL, REDIS_URL, ...) and the connection URL with the password masked.",
+            "inputSchema": name_only.clone()
+        },
+        {
+            "name": "provision_service",
+            "description": "Add a database to a project even if it was not detected: kind postgres (PostgreSQL 18 with pgvector) or redis (Valkey, Redis-compatible). Waits until it is ready; deploy again so the app gets its env vars.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string" },
+                    "kind": { "type": "string", "enum": ["postgres", "redis", "valkey"] }
+                },
+                "required": ["name", "kind"]
+            }
+        },
+        {
+            "name": "get_service",
+            "description": "One service of a project (see list_services).",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "name": { "type": "string" }, "kind": { "type": "string" } },
+                "required": ["name", "kind"]
+            }
+        },
+        {
+            "name": "service_logs",
+            "description": "Console of a database VM: its start script and the database's own log (use it when a deploy fails with service_failed).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string" },
+                    "kind": { "type": "string" },
+                    "lines": { "type": "integer", "description": "most recent lines (default 200)" }
+                },
+                "required": ["name", "kind"]
             }
         },
         {
@@ -220,6 +259,22 @@ async fn call_tool(ctx: &Ctx, name: &str, args: &Value) -> Result<String> {
             let path = format!("/projects/{}/deploy", arg("name")?);
             api(ctx, reqwest::Method::DELETE, &path, None).await?;
             Ok("stopped".into())
+        }
+        "list_services" => api(ctx, reqwest::Method::GET, &format!("/projects/{}/services", arg("name")?), None).await,
+        "provision_service" => {
+            let path = format!("/projects/{}/services", arg("name")?);
+            api(ctx, reqwest::Method::POST, &path, Some(json!({ "kind": arg("kind")? }))).await
+        }
+        "get_service" => {
+            let path = format!("/projects/{}/services/{}", arg("name")?, arg("kind")?);
+            api(ctx, reqwest::Method::GET, &path, None).await
+        }
+        "service_logs" => {
+            let mut path = format!("/projects/{}/services/{}/logs", arg("name")?, arg("kind")?);
+            if let Some(n) = args["lines"].as_u64() {
+                path.push_str(&format!("?lines={n}"));
+            }
+            api(ctx, reqwest::Method::GET, &path, None).await
         }
         "list_projects" => api(ctx, reqwest::Method::GET, "/projects", None).await,
         "list_deployments" => {

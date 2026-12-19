@@ -25,3 +25,4 @@ proto.workspace = true
 analyzer.workspace = true
 services.workspace = true
 scheduler.workspace = true
+ring.workspace = true

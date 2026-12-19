@@ -206,6 +206,25 @@ Real apps install their dependencies and are reported healthy only when they act
 
 ## Phase 2: A database per app, each in its own microVM
 
+**Round 1 built** on branch `phase-2-databases` (2026-12-18): 2A, 2B, 2C, 2D and the interface.
+Checks with tick boxes are in `phase_Tests/Phase_2_Databases.md` (to be run by the user on real
+Firecracker). **Round 2 (not started):** 2A+ app volumes, 2E MySQL, 2F FerretDB, 2G backups.
+Differences from the plan below:
+
+- Newer engines: **PostgreSQL 18** (PGDG apt repository; Ubuntu 24.04 only has 16) and
+  **Valkey 9** (built from the newest 9.x tag), images `postgres18` / `valkey9`, start scripts
+  `images/ca-postgres.sh` / `ca-valkey.sh`.
+- Readiness: the start script creates `/run/ca-ready` and the guest agent checks
+  `/ready?check=file:/run/ca-ready` (plus the port from the host), instead of a `pg` check.
+- `pg_hba` admits the whole VM network with a password; the firewall link (2B) is what keeps
+  other projects out. The credentials come in as the VM's env, not `/etc/ca/service.env`.
+- Valkey uses `requirepass` (one user), not ACL users yet.
+- Provisioning runs inside the deploy job (and `POST …/services`), not a separate
+  `provision_service` job; `CA_SERVICES_MODE=vm|shared` picks VMs or the Phase 1 shared Postgres.
+- The analyzer detects the `pgvector` package; `langchain` and Prisma `vector` are not detected yet.
+- `ca delete NAME [--delete-data --confirm]` and `ca services NAME remove KIND [--delete-data
+  --confirm]`: the data (volume and password) is kept unless asked. Restore and resize come with 2G.
+
 ```
  project "shop":  app VM (replaced each deploy) ──5432──► shop-postgres VM (+ volume, fixed IP)
                                                 └─6379──► shop-redis VM    (+ volume, fixed IP)
@@ -213,18 +232,18 @@ Real apps install their dependencies and are reported healthy only when they act
 
 | # | Item | Mark | Code |
 |---|---|---|---|
-| 2A | **Durable VMs + volumes.** Volumes are sparse ext4 files in `/var/lib/cloud-agent/volumes/`, attached as `/dev/vdb`, never deleted with the VM. VM specs are saved; `service` VMs boot again when the host agent starts. Fixed index, tap and IP per service VM | 🔵 | D3; `firecracker` `DriveSpec`; host agent `volumes.rs`, `specs.rs`, reserved indexes in `Inner` |
+| 2A ✅ | **Durable VMs + volumes.** Volumes are sparse ext4 files in `/var/lib/cloud-agent/volumes/`, attached as `/dev/vdb`, never deleted with the VM. VM specs are saved; `service` VMs boot again when the host agent starts. Fixed index, tap and IP per service VM | 🔵 | D3; `firecracker` `DriveSpec`; host agent `volumes.rs`, `specs.rs`, reserved indexes in `Inner` |
 | 2A+ | **App volumes** (Ample's persistent disk): `volumes = [{ mount = "/data", size = "1G" }]`, kept across deploys | 🔵 | same API; the deploy attaches the project's volume |
-| 2B | **App → database network:** iptables ACCEPT on (app tap → db tap, engine port) above the VM-to-VM DROP; added and removed with the app VM | 🔵 | `network::allow_link/revoke_link`; host agent applies the links in `CreateVmRequest.links` |
-| 2C | **Postgres 17 + pgvector** image (`images/postgres17.sh`). On first boot it initialises the data directory on the volume, creates the database and user from `/etc/ca/service.env`, and listens only on its IP; `pg_hba` admits only the app's IP | 🔵 | `images/`; guest `/ready?check=pg` |
-| 2C | **Provisioning:** job `provision_service`. A deploy waits until its databases are ready, then injects `DATABASE_URL` (credentials stay stable, from D4) | 🟢 control plane / 🔵 real | `services` gets `trait Backend { Shared, Vm }`; table `service_instances` gets `vm_id, volume, ip, port, size, secret_ref`; `api/src/secrets.rs` |
-| 2C | **Reconcile repairs:** a missing or exited database VM boots again on the same volume (never marked `failed`) | 🟢 / 🔵 | `reconcile.rs`: branch for service VMs |
-| 2C | **pgvector:** the analyzer detects `pgvector`, `langchain`, Prisma `vector`; the extension is enabled, also on the shared cluster | 🟢 | `analyzer`; `services/postgres.rs` |
-| 2D | **Valkey:** 256 MiB, ACL password, AOF on the volume, `REDIS_URL` | 🔵 | `images/valkey8.sh`; `services/redis.rs` |
+| 2B ✅ | **App → database network:** iptables ACCEPT on (app tap → db tap, engine port) above the VM-to-VM DROP; added and removed with the app VM | 🔵 | `network::allow_link/revoke_link`; host agent applies the links in `CreateVmRequest.links` |
+| 2C ✅ | **Postgres 18 + pgvector** image (`postgres18`, `images/ca-postgres.sh`; planned as 17). On first boot it initialises the data directory on the volume, creates the database and user from `/etc/ca/service.env`, and listens only on its IP; `pg_hba` admits only the app's IP | 🔵 | `images/`; guest `/ready?check=pg` |
+| 2C ✅ | **Provisioning:** job `provision_service`. A deploy waits until its databases are ready, then injects `DATABASE_URL` (credentials stay stable, from D4) | 🟢 control plane / 🔵 real | `services` gets `trait Backend { Shared, Vm }`; table `service_instances` gets `vm_id, volume, ip, port, size, secret_ref`; `api/src/secrets.rs` |
+| 2C ✅ | **Reconcile repairs:** a missing or exited database VM boots again on the same volume (never marked `failed`) | 🟢 / 🔵 | `reconcile.rs`: branch for service VMs |
+| 2C ✅ | **pgvector:** the analyzer detects `pgvector`, `langchain`, Prisma `vector`; the extension is enabled, also on the shared cluster | 🟢 | `analyzer`; `services/postgres.rs` |
+| 2D ✅ | **Valkey 9** (planned as 8): 256 MiB, password, AOF on the volume, `REDIS_URL` | 🔵 | `valkey9`, `images/ca-valkey.sh`; `services/vm.rs` |
 | 2E | **MySQL 8.4:** `DATABASE_URL=mysql://…` | 🔵 | `images/mysql84.sh`; `services/mysql.rs` |
 | 2F | **FerretDB 2** on Postgres + DocumentDB, `MONGODB_URI` | 🔵 | `images/ferretdb2.sh`; `services/mongo.rs` |
 | 2G | **Backups:** nightly dumps (`pg_dump`, `mysqldump`, Valkey RDB) to `CA_BACKUP_DIR` with 7-day retention; `ca services restore`, resize, delete only with `--confirm`; deleting a project asks whether to keep the data | 🔵 | job `backup`; uses `/exec` → needs D2 exec (pulled forward from 5) |
-| — | **Interface:** `ca services`, `GET/POST /projects/{n}/services`, MCP `list_services`, `provision_service`, `get_service` (password hidden), `service_logs` | 🟢 | `routes.rs`, `cli`, `mcp` |
+| — ✅ | **Interface:** `ca services`, `GET/POST /projects/{n}/services`, MCP `list_services`, `provision_service`, `get_service` (password hidden), `service_logs` | 🟢 | `routes.rs`, `cli`, `mcp` |
 
 **Tests:**
 - The fake host agent gains volumes and service VMs.
