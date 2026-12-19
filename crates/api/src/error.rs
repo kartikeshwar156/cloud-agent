@@ -49,10 +49,30 @@ impl IntoResponse for AppError {
 impl<E: Into<anyhow::Error>> From<E> for AppError {
     fn from(e: E) -> Self {
         let error = e.into();
+        // The host agent said the request itself can't be done: pass that on.
+        if let Some(r) = error.chain().find_map(|c| c.downcast_ref::<Refused>()) {
+            return Self::new(r.status, r.message.clone());
+        }
         let code = Coded::find(&error).map_or(error_code::INTERNAL, |c| c.code);
         Self { status: StatusCode::INTERNAL_SERVER_ERROR, error, code, hint: None }
     }
 }
+
+/// The host agent answered 400, 404 or 409 to something a user asked for directly (a backup, a
+/// restore, a resize): the API answers the same, not 500.
+#[derive(Debug)]
+pub struct Refused {
+    pub status: StatusCode,
+    pub message: String,
+}
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for Refused {}
 
 /// An error with a machine-readable code (`proto::error_code`), carried through `anyhow`.
 /// A failed deployment records the code of the first `Coded` in its error chain.

@@ -3,13 +3,14 @@ use axum::http::StatusCode;
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use proto::{
-    BuildRequest, BuildResult, CreateVmRequest, LogsResponse, ReadyResponse, SnapshotInfo, VmInfo, VolumeInfo,
-    VolumeRequest, WorkloadKind, SERVICE_READY_FILE,
+    BackupInfo, BuildRequest, BuildResult, CreateBackupRequest, CreateVmRequest, LogsResponse, ReadyResponse,
+    ResizeVolumeRequest, RestoreResult, SnapshotInfo, VmInfo, VolumeInfo, VolumeRequest, WorkloadKind,
+    SERVICE_READY_FILE,
 };
 use serde_json::{json, Value};
 
 use crate::error::{self, ApiResult, AppError};
-use crate::state::{self, AppState, ReserveError};
+use crate::state::{self, AppState, OpError, ReserveError};
 
 pub fn router(state: AppState) -> Router {
     Router::new()
@@ -20,11 +21,17 @@ pub fn router(state: AppState) -> Router {
         .route("/vms/{id}/ready", get(vm_ready))
         .route("/builds", post(run_build))
         .route("/builds/{id}", delete(delete_build))
+        .route("/vms/{id}/stop", post(stop_vm))
+        .route("/vms/{id}/start", post(start_vm))
         .route("/vms/{id}/pause", post(pause_vm))
         .route("/vms/{id}/resume", post(resume_vm))
         .route("/vms/{id}/snapshot", post(snapshot_vm))
         .route("/volumes", get(list_volumes).post(create_volume))
         .route("/volumes/{id}", get(get_volume).delete(delete_volume))
+        .route("/volumes/{id}/resize", post(resize_volume))
+        .route("/backups", get(list_backups).post(create_backup))
+        .route("/backups/{id}", delete(delete_backup))
+        .route("/backups/{id}/restore", post(restore_backup))
         .with_state(state)
 }
 
@@ -50,6 +57,7 @@ async fn list_vms(State(st): State<AppState>) -> Json<Vec<VmInfo>> {
         })
         .collect();
     out.extend(inner.down.values().map(|d| d.info.clone()));
+    out.extend(inner.parked.values().map(|p| p.info.clone()));
     out.sort_by_key(|v| v.index);
     Json(out)
 }
@@ -87,7 +95,10 @@ async fn reserve(st: &AppState, id: &str, preferred: Option<u8>, volumes: &[Stri
 
 fn check_mount(path: &str) -> ApiResult<()> {
     let ok = path.starts_with('/') && path.len() > 1 && !path.contains(char::is_whitespace) && !path.contains("..");
-    let reserved = ["/", "/app", "/etc", "/usr", "/bin", "/sbin", "/lib", "/proc", "/sys", "/dev", "/run", "/tmp"];
+    let reserved = [
+        "/", "/app", "/etc", "/usr", "/bin", "/sbin", "/lib", "/lib64", "/proc", "/sys", "/dev", "/run", "/tmp", "/var",
+        "/boot", "/root",
+    ];
     if ok && !reserved.contains(&path.trim_end_matches('/')) {
         Ok(())
     } else {
@@ -129,6 +140,7 @@ async fn create_vm(
     }
 
     let volumes: Vec<String> = req.volumes.iter().map(|m| m.volume.clone()).collect();
+    st.wait_for_volumes(&volumes).await;
     let index = reserve(&st, &req.id, req.index, &volumes).await?;
     // In its own task: if the caller disconnects, the boot still finishes and the network
     // slot is released or handed to the VM, never leaked.
@@ -218,23 +230,27 @@ async fn delete_build(State(st): State<AppState>, Path(id): Path<String>) -> Api
 
 /// One health probe, made from the host: what users of the app would see.
 async fn vm_ready(State(st): State<AppState>, Path(id): Path<String>) -> ApiResult<Json<ReadyResponse>> {
-    let (info, exited) = {
+    let (info, exited, console) = {
         let mut inner = st.inner.lock().await;
         if let Some(d) = inner.down.get(&id) {
             let detail = match &d.last_error {
                 Some(e) => format!("the VM is down and will be booted again ({e})"),
                 None => "the VM is being booted again".into(),
             };
-            return Ok(Json(ReadyResponse { id, ready: false, exited: false, app_restarts: None, detail }));
+            return Ok(Json(ReadyResponse { id, ready: false, exited: false, app_restarts: None, out_of_memory: false, detail }));
+        }
+        if inner.parked.contains_key(&id) {
+            let detail = "the VM is stopped".into();
+            return Ok(Json(ReadyResponse { id, ready: false, exited: false, app_restarts: None, out_of_memory: false, detail }));
         }
         let entry = inner.vms.get_mut(&id).ok_or_else(|| not_found(&id))?;
         let exited = entry.vm.has_exited();
         if exited {
             entry.info.state = "exited".into();
         }
-        (entry.info.clone(), exited)
+        (entry.info.clone(), exited, entry.vm.console_log())
     };
-    let mut resp = ReadyResponse { id, ready: false, exited, app_restarts: None, detail: String::new() };
+    let mut resp = ReadyResponse { id, ready: false, exited, app_restarts: None, out_of_memory: false, detail: String::new() };
     if exited {
         if info.durable {
             // The supervisor boots it again; not a final state.
@@ -248,6 +264,9 @@ async fn vm_ready(State(st): State<AppState>, Path(id): Path<String>) -> ApiResu
 
     let guest = state::guest_health(&info.guest_ip).await;
     resp.app_restarts = guest.and_then(|g| g.app_restarts);
+    resp.out_of_memory = guest.is_some_and(|g| g.oom_kills > 0)
+        // Node gives up by itself, before the kernel has to kill it.
+        || (resp.app_restarts.is_some_and(|n| n > 0) && state::node_heap_exhausted(&console).await);
     match (info.kind, info.port) {
         (WorkloadKind::Service, Some(port)) => match state::tcp_open(&info.guest_ip, port).await {
             Ok(()) => {
@@ -308,6 +327,9 @@ async fn get_vm(State(st): State<AppState>, Path(id): Path<String>) -> ApiResult
     if let Some(d) = inner.down.get(&id) {
         return Ok(Json(d.info.clone()));
     }
+    if let Some(p) = inner.parked.get(&id) {
+        return Ok(Json(p.info.clone()));
+    }
     let entry = inner.vms.get_mut(&id).ok_or_else(|| not_found(&id))?;
     if entry.vm.has_exited() {
         entry.info.state = "exited".into();
@@ -332,7 +354,10 @@ async fn vm_logs(State(st): State<AppState>, Path(id): Path<String>) -> ApiResul
         match (inner.vms.get(&id), inner.down.get(&id)) {
             (Some(e), _) => e.vm.console_log(),
             (None, Some(d)) => std::path::PathBuf::from(&d.info.work_dir).join("console.log"),
-            (None, None) => return Err(not_found(&id)),
+            (None, None) => match inner.parked.get(&id) {
+                Some(p) => std::path::PathBuf::from(&p.info.work_dir).join("console.log"),
+                None => return Err(not_found(&id)),
+            },
         }
     };
     let text = tokio::fs::read_to_string(&path).await.unwrap_or_default();
@@ -342,6 +367,28 @@ async fn vm_logs(State(st): State<AppState>, Path(id): Path<String>) -> ApiResul
         .map(|l| l.to_string())
         .collect();
     Ok(Json(LogsResponse { id, lines }))
+}
+
+/// Runs to its end even if the caller disconnects: a VM must not stay paused or stopped.
+async fn to_the_end<T: Send + 'static>(
+    op: impl std::future::Future<Output = Result<T, OpError>> + Send + 'static,
+) -> ApiResult<T> {
+    let result = tokio::spawn(op).await.map_err(|e| anyhow::anyhow!("the operation failed: {e}"))?;
+    result.map_err(|e| match e {
+        OpError::NotFound(msg) => AppError::new(StatusCode::NOT_FOUND, msg),
+        OpError::Conflict(msg) => AppError::new(StatusCode::CONFLICT, msg),
+        OpError::Failed(e) => e.into(),
+    })
+}
+
+/// Stops an app VM cleanly but keeps its disk and IP; its volumes become free.
+async fn stop_vm(State(st): State<AppState>, Path(id): Path<String>) -> ApiResult<Json<VmInfo>> {
+    Ok(Json(to_the_end(async move { st.stop_vm(&id).await }).await?))
+}
+
+/// Boots a stopped VM again, as it was.
+async fn start_vm(State(st): State<AppState>, Path(id): Path<String>) -> ApiResult<Json<VmInfo>> {
+    Ok(Json(to_the_end(async move { st.start_vm(&id).await }).await?))
 }
 
 async fn pause_vm(State(st): State<AppState>, Path(id): Path<String>) -> ApiResult<StatusCode> {
@@ -424,6 +471,61 @@ async fn delete_volume(State(st): State<AppState>, Path(id): Path<String>) -> Ap
     } else {
         Err(AppError::new(StatusCode::NOT_FOUND, format!("volume {id} not found")))
     }
+}
+
+/// Grows a volume (never shrinks). A VM that uses it is stopped meanwhile.
+async fn resize_volume(
+    State(st): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<ResizeVolumeRequest>,
+) -> ApiResult<Json<VolumeInfo>> {
+    check_id(&id)?;
+    if req.size_mib > crate::volumes::MAX_MIB {
+        return Err(AppError::new(StatusCode::BAD_REQUEST, "size_mib must be at most 1048576"));
+    }
+    let resized = {
+        let st = st.clone();
+        to_the_end(async move { st.resize_volume(&id, req.size_mib).await }).await?
+    };
+    Ok(Json(volume_with_owner(&st, resized).await))
+}
+
+// ---------------------------------------------------------------- backups
+
+/// `<volume>-<unix millis>`
+fn check_backup_id(id: &str) -> ApiResult<()> {
+    match id.rsplit_once('-') {
+        Some((volume, at)) if !at.is_empty() && at.len() <= 20 && at.bytes().all(|b| b.is_ascii_digit()) => check_id(volume),
+        _ => Err(AppError::new(StatusCode::BAD_REQUEST, format!("invalid backup id {id:?}"))),
+    }
+}
+
+async fn list_backups(State(st): State<AppState>) -> ApiResult<Json<Vec<BackupInfo>>> {
+    Ok(Json(st.backups.list().await?))
+}
+
+async fn create_backup(
+    State(st): State<AppState>,
+    Json(req): Json<CreateBackupRequest>,
+) -> ApiResult<(StatusCode, Json<BackupInfo>)> {
+    check_id(&req.volume)?;
+    check_id(&req.reason)?;
+    let b = to_the_end(async move { st.backup(&req.volume, &req.reason).await }).await?;
+    Ok((StatusCode::CREATED, Json(b)))
+}
+
+async fn delete_backup(State(st): State<AppState>, Path(id): Path<String>) -> ApiResult<StatusCode> {
+    check_backup_id(&id)?;
+    if st.backups.delete(&id).await? {
+        Ok(StatusCode::NO_CONTENT)
+    } else {
+        Err(AppError::new(StatusCode::NOT_FOUND, format!("backup {id} not found")))
+    }
+}
+
+async fn restore_backup(State(st): State<AppState>, Path(id): Path<String>) -> ApiResult<Json<RestoreResult>> {
+    check_backup_id(&id)?;
+    Ok(Json(to_the_end(async move { st.restore(&id).await }).await?))
 }
 
 fn not_found(id: &str) -> AppError {

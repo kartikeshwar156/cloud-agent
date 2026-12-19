@@ -100,6 +100,11 @@ impl RunningVm {
         Ok((snapshot_path, mem_file_path))
     }
 
+    /// Kills the process without waiting for it.
+    pub fn kill(&mut self) {
+        let _ = self.child.start_kill();
+    }
+
     pub async fn shutdown(mut self) -> Result<()> {
         let _ = self.child.start_kill();
         let _ = self.child.wait().await;

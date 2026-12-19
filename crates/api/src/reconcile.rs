@@ -3,12 +3,16 @@
 //!
 //! - A `running` deployment whose VM is gone or has exited becomes `failed`, and the project
 //!   no longer points at it.
+//! - A `running` deployment whose VM was stopped for a deploy that then died half-way is
+//!   started again.
 //! - A VM we created whose deployment is stopped or cancelled, or failed and superseded by a
 //!   newer deployment, is deleted. The newest failed one is kept, so its logs stay readable.
 //! - A VM we know nothing about (e.g. one made by hand with `curl .../vms`) is only reported.
 //! - A project's database VM is never removed here and never marked failed. If its host agent
 //!   no longer has it at all, it is created again, on its volume and its old IP. (One that is
 //!   merely down is booted again by the host agent itself.)
+//! - A `running` deployment whose app ran out of memory (and was restarted in its VM) gets a
+//!   warning, shown by `ca status`.
 //! - The scheduler's VM count per host is reset to what the host reports.
 
 use std::collections::HashMap;
@@ -18,7 +22,7 @@ use proto::{error_code, DeploymentStatus as S};
 use serde::Serialize;
 use tokio::task::JoinHandle;
 
-use crate::{db, dbvm, hostagent, AppState};
+use crate::{db, deploy, dbvm, hostagent, jobs, AppState};
 
 #[derive(Debug, Default, Serialize)]
 pub struct Report {
@@ -28,15 +32,18 @@ pub struct Report {
     pub removed: Vec<String>,
     /// VMs on a host that the control plane did not create.
     pub unknown: Vec<String>,
-    /// Database VMs that were missing and were created again on their volume.
+    /// Database VMs that were missing and were created again on their volume, and app VMs that
+    /// were stopped and are started again.
     pub repaired: Vec<String>,
+    /// Running deployments that were found to have run out of memory.
+    pub out_of_memory: Vec<String>,
     /// Hosts whose agent could not be reached (nothing was changed for them).
     pub unreachable_hosts: Vec<String>,
 }
 
 impl Report {
     pub fn is_empty(&self) -> bool {
-        self.lost.is_empty() && self.removed.is_empty() && self.repaired.is_empty() && self.unreachable_hosts.is_empty()
+        self.lost.is_empty() && self.out_of_memory.is_empty() && self.removed.is_empty() && self.repaired.is_empty() && self.unreachable_hosts.is_empty()
     }
 }
 
@@ -64,6 +71,16 @@ pub async fn run_once(st: &AppState) -> Result<Report> {
                 Some(vm) if vm.state == "exited" => {
                     Some("VM exited (the app or the guest stopped); see `ca logs`".to_string())
                 }
+                Some(vm) if vm.state == "stopped" => {
+                    // A deploy in progress stopped it to use its volume; else it should run.
+                    if !jobs::has_running(&st.db, &d.project).await? {
+                        match hostagent::start_vm(&st.http, &host.agent_url, &vm.id).await {
+                            Ok(_) => report.repaired.push(vm.id.clone()),
+                            Err(e) => tracing::warn!(vm = %vm.id, error = %format!("{e:#}"), "could not start the VM again"),
+                        }
+                    }
+                    None
+                }
                 Some(_) => None,
             };
             if let Some(problem) = problem {
@@ -84,6 +101,27 @@ pub async fn run_once(st: &AppState) -> Result<Report> {
                 Ok(true) => report.repaired.push(vm_id.clone()),
                 Ok(false) => {}
                 Err(e) => tracing::warn!(vm = %vm_id, error = %format!("{e:#}"), "could not create the database VM again"),
+            }
+        }
+
+        // At the same time: an app that does not answer takes seconds to probe.
+        let mut probes = tokio::task::JoinSet::new();
+        for d in running.iter().filter(|d| d.warning.is_none()) {
+            if live.get(d.id.as_str()).is_some_and(|vm| vm.state == "running") {
+                let (http, agent, id) = (st.http.clone(), host.agent_url.clone(), d.id.clone());
+                probes.spawn(async move {
+                    let oom = hostagent::ready(&http, &agent, &id).await.is_ok_and(|r| r.out_of_memory);
+                    oom.then_some(id)
+                });
+            }
+        }
+        while let Some(probe) = probes.join_next().await {
+            let Some(d) = probe.ok().flatten().and_then(|id| running.iter().find(|d| d.id == id)) else { continue };
+            let mem = d.mem_mib.unwrap_or(512) as u32;
+            let warning = deploy::out_of_memory_message(&d.project, mem, st.cfg.max_app_mem_mib);
+            if db::warn_deployment(&st.db, &d.id, &warning).await? {
+                db::event(&st.db, &d.id, warning).await;
+                report.out_of_memory.push(d.id.clone());
             }
         }
 

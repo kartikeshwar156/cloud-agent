@@ -18,6 +18,9 @@ pub struct Config {
     /// Persistent disks for database VMs (`<id>.ext4` + `<id>.json`). Env `CA_VOLUMES_DIR`.
     /// Never cleaned up automatically: deleting a volume is always an explicit request.
     pub volumes_dir: PathBuf,
+    /// Copies of volumes (`<id>.ext4` + `<id>.json`). Env `CA_BACKUP_DIR`. Put it on another
+    /// disk than `volumes_dir` to also survive a disk failure.
+    pub backups_dir: PathBuf,
     /// Saved specs of durable VMs (`<id>.json`), booted again when the host agent starts.
     pub specs_dir: PathBuf,
     /// How long a durable VM gets to shut down cleanly before it is killed.
@@ -68,6 +71,9 @@ impl Config {
             volumes_dir: var("CA_VOLUMES_DIR")
                 .map(PathBuf::from)
                 .unwrap_or_else(|| state_dir.join("volumes")),
+            backups_dir: var("CA_BACKUP_DIR")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| state_dir.join("backups")),
             specs_dir: state_dir.join("specs"),
             stop_grace: std::time::Duration::from_secs(
                 var("CA_STOP_GRACE_SECS").and_then(|v| v.parse().ok()).unwrap_or(20),

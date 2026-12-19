@@ -7,12 +7,16 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use firecracker::{NetSpec, RunningVm, VmSpec};
 use network::TapConfig;
-use proto::{BuildRequest, BuildResult, CreateVmRequest, VmInfo, WorkloadKind, HOST_GATEWAY_PLACEHOLDER};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use proto::{
+    BackupInfo, BuildRequest, BuildResult, CreateVmRequest, RestoreResult, VmInfo, VolumeInfo, WorkloadKind,
+    HOST_GATEWAY_PLACEHOLDER,
+};
+use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::{watch, Mutex};
 
 use crate::config::Config;
+use crate::backups::Backups;
 use crate::specs;
 use crate::volumes::Volumes;
 
@@ -50,6 +54,31 @@ pub struct DownVm {
     pub last_error: Option<String>,
 }
 
+/// A VM stopped with `POST /vms/{id}/stop`. It keeps its disk and network index, not its
+/// volumes: the next version of the app needs them. If that version fails, this one is started
+/// again as it was.
+pub struct ParkedVm {
+    pub info: VmInfo,
+    pub req: CreateVmRequest,
+}
+
+/// Owner of a volume that is being copied, restored or resized while no VM uses it.
+const VOLUME_OP: &str = "(a backup, restore or resize)";
+
+/// Why an operation on a VM or volume did not happen.
+#[derive(Debug)]
+pub enum OpError {
+    NotFound(String),
+    Conflict(String),
+    Failed(anyhow::Error),
+}
+
+impl From<anyhow::Error> for OpError {
+    fn from(e: anyhow::Error) -> Self {
+        Self::Failed(e)
+    }
+}
+
 /// A durable VM that ran this long counts as stable again (its backoff starts over).
 const STABLE_AFTER: Duration = Duration::from_secs(60);
 const SUPERVISE_EVERY: Duration = Duration::from_secs(2);
@@ -75,11 +104,23 @@ pub struct Inner {
     pub booting: HashSet<String>,
     /// Volume id -> the VM it is attached to (also while that VM boots or is down).
     pub volumes_in_use: HashMap<String, String>,
+    /// Stopped on request; see [`ParkedVm`].
+    pub parked: HashMap<String, ParkedVm>,
+    /// VMs being stopped, started, or paused for a backup: hands off until that is done.
+    pub busy: HashSet<String>,
 }
 
 impl Inner {
     fn exists(&self, id: &str) -> bool {
-        self.vms.contains_key(id) || self.down.contains_key(id) || self.booting.contains(id)
+        self.vms.contains_key(id)
+            || self.down.contains_key(id)
+            || self.parked.contains_key(id)
+            || self.booting.contains(id)
+    }
+
+    fn park(&mut self, e: &VmEntry) {
+        let vm = ParkedVm { info: stopped_info(&e.info), req: e.req.clone() };
+        self.parked.insert(e.info.id.clone(), vm);
     }
 
     /// The tap device of a VM that exists (running or down).
@@ -116,11 +157,14 @@ impl Inner {
         added
     }
 
-    fn free(&mut self, index: u8, volumes: &[String]) {
+    /// Gives back a VM's network index and the volumes it holds.
+    fn free(&mut self, id: &str, index: u8) {
         self.used_indexes.remove(&index);
-        for v in volumes {
-            self.volumes_in_use.remove(v);
-        }
+        self.free_volumes(id);
+    }
+
+    fn free_volumes(&mut self, id: &str) {
+        self.volumes_in_use.retain(|_, owner| owner != id);
     }
 }
 
@@ -143,16 +187,19 @@ pub struct AppState {
     /// restarted mid-build) waits for the running one instead of failing.
     pub builds: Arc<Mutex<HashMap<String, BuildWatch>>>,
     pub volumes: Volumes,
+    pub backups: Backups,
 }
 
 impl AppState {
     pub fn new(cfg: Config) -> Self {
         let volumes = Volumes::new(cfg.volumes_dir.clone());
+        let backups = Backups::new(cfg.backups_dir.clone());
         Self {
             cfg: Arc::new(cfg),
             inner: Arc::new(Mutex::new(Inner::default())),
             builds: Arc::default(),
             volumes,
+            backups,
         }
     }
 
@@ -229,21 +276,17 @@ impl AppState {
                 drop(inner);
                 allow(&inbound).await;
             }
-            None => {
-                let volumes: Vec<String> = inner
-                    .volumes_in_use
-                    .iter()
-                    .filter(|(_, owner)| owner.as_str() == id)
-                    .map(|(v, _)| v.clone())
-                    .collect();
-                inner.free(index, &volumes);
-            }
+            None => inner.free(id, index),
         }
     }
 
     /// Tap device, links, rootfs (a copy of the image, or the build artifact moved in place),
     /// bake, boot. On error the caller releases the index; links made here are revoked.
     pub async fn boot(&self, req: &CreateVmRequest, index: u8) -> Result<VmEntry> {
+        self.boot_disk(req, index, Disk::Fresh).await
+    }
+
+    async fn boot_disk(&self, req: &CreateVmRequest, index: u8, disk: Disk) -> Result<VmEntry> {
         let tap = TapConfig::for_index(index);
 
         let mut drives = Vec::new();
@@ -279,7 +322,7 @@ impl AppState {
         for l in &links {
             network::allow_link(&l.from_tap, &l.to_tap, l.port).await?;
         }
-        match self.boot_vm(req, index, &tap, drives, &mounts).await {
+        match self.boot_vm(req, index, disk, &tap, drives, &mounts).await {
             Ok((info, vm)) => Ok(VmEntry { info, vm, req: req.clone(), links, started: Instant::now() }),
             Err(e) => {
                 revoke(&links).await;
@@ -292,17 +335,23 @@ impl AppState {
         &self,
         req: &CreateVmRequest,
         index: u8,
+        disk: Disk,
         tap: &TapConfig,
         drives: Vec<PathBuf>,
         mounts: &[builder::Mount<'_>],
     ) -> Result<(VmInfo, RunningVm)> {
         let cfg = &self.cfg;
         let work_dir = cfg.work_dir.join(&req.id);
-        let _ = tokio::fs::remove_dir_all(&work_dir).await;
-        tokio::fs::create_dir_all(&work_dir).await?;
-
         let rootfs = work_dir.join("rootfs.ext4");
+        if disk == Disk::Fresh {
+            let _ = tokio::fs::remove_dir_all(&work_dir).await;
+            tokio::fs::create_dir_all(&work_dir).await?;
+        } else if !rootfs.is_file() {
+            anyhow::bail!("the disk of VM {} is gone", req.id);
+        }
+
         let base = match &req.artifact {
+            _ if disk == Disk::Keep => None,
             Some(artifact) => {
                 move_file(&self.artifact_path(artifact), &rootfs)
                     .await
@@ -329,7 +378,7 @@ impl AppState {
         builder::bake(&builder::BakeSpec {
             base_rootfs: base.as_deref(),
             out_rootfs: &rootfs,
-            app_dir: if req.artifact.is_some() { None } else { req.app_dir.as_deref().map(Path::new) },
+            app_dir: if req.artifact.is_some() || disk == Disk::Keep { None } else { req.app_dir.as_deref().map(Path::new) },
             start_command: req.start_command.as_deref(),
             env: &env,
             gateway: tap.host_ip,
@@ -379,7 +428,7 @@ impl AppState {
     /// Its volumes are kept. Err(true): no such VM; Err(false): it is booting right now.
     pub async fn remove_vm(&self, id: &str) -> std::result::Result<(), bool> {
         let (info, entry, mut links) = {
-            let mut inner = self.inner.lock().await;
+            let mut inner = self.lock_idle(id).await;
             if inner.booting.contains(id) {
                 return Err(false);
             }
@@ -387,10 +436,12 @@ impl AppState {
                 (e.info.clone(), Some(e))
             } else if let Some(d) = inner.down.remove(id) {
                 (d.info, None)
+            } else if let Some(p) = inner.parked.remove(id) {
+                (p.info, None)
             } else {
                 return Err(true);
             };
-            inner.free(info.index, &info.volumes);
+            inner.free(id, info.index);
             // Other VMs' links to this one go too: its index (and tap) may be reused.
             let mut inbound = Vec::new();
             for other in inner.vms.values_mut() {
@@ -409,7 +460,7 @@ impl AppState {
         }
         revoke(&links).await;
         if let Some(e) = entry {
-            if info.durable {
+            if info.durable || !info.volumes.is_empty() {
                 let _ = e.vm.stop(self.cfg.stop_grace).await;
             } else {
                 let _ = e.vm.shutdown().await;
@@ -424,6 +475,279 @@ impl AppState {
         }
         tracing::info!(id, "VM removed");
         Ok(())
+    }
+
+    /// The state, once no operation is running on VM `id` (a backup pauses it for a moment, a
+    /// restore stops it).
+    async fn lock_idle(&self, id: &str) -> tokio::sync::MutexGuard<'_, Inner> {
+        loop {
+            let inner = self.inner.lock().await;
+            if !inner.busy.contains(id) {
+                return inner;
+            }
+            drop(inner);
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
+    /// Stops an app VM cleanly and gives its volumes back, but keeps its disk and IP, so
+    /// [`Self::start_vm`] can bring it back as it was. Stopping a stopped VM is fine.
+    pub async fn stop_vm(&self, id: &str) -> std::result::Result<VmInfo, OpError> {
+        let entry = {
+            let mut inner = self.lock_idle(id).await;
+            if let Some(p) = inner.parked.get(id) {
+                return Ok(p.info.clone());
+            }
+            if inner.booting.contains(id) {
+                return Err(OpError::Conflict(format!("VM {id} is booting")));
+            }
+            if inner.down.contains_key(id) || inner.vms.get(id).is_some_and(|e| e.req.durable) {
+                return Err(OpError::Conflict(format!("VM {id} is durable (kept running); delete it instead")));
+            }
+            let e = inner.vms.remove(id).ok_or_else(|| OpError::NotFound(format!("VM {id} not found")))?;
+            inner.park(&e);
+            inner.busy.insert(id.to_string());
+            e
+        };
+        revoke(&entry.links).await;
+        let info = stopped_info(&entry.info);
+        let _ = entry.vm.stop(self.cfg.stop_grace).await;
+        let mut inner = self.inner.lock().await;
+        inner.busy.remove(id);
+        inner.free_volumes(id);
+        tracing::info!(id, "VM stopped; its disk is kept");
+        Ok(info)
+    }
+
+    /// Boots a VM stopped by [`Self::stop_vm`] again: same disk, same IP, same volumes.
+    pub async fn start_vm(&self, id: &str) -> std::result::Result<VmInfo, OpError> {
+        let (req, index) = {
+            let mut inner = self.lock_idle(id).await;
+            if let Some(e) = inner.vms.get(id) {
+                return Ok(e.info.clone());
+            }
+            let p = inner.parked.get(id).ok_or_else(|| OpError::NotFound(format!("no stopped VM {id}")))?;
+            let (req, index) = (p.req.clone(), p.info.index);
+            for m in &req.volumes {
+                if let Some(owner) = inner.volumes_in_use.get(&m.volume).filter(|o| *o != id) {
+                    return Err(OpError::Conflict(format!("volume {} is attached to VM {owner}", m.volume)));
+                }
+            }
+            for m in &req.volumes {
+                inner.volumes_in_use.insert(m.volume.clone(), id.to_string());
+            }
+            inner.busy.insert(id.to_string());
+            (req, index)
+        };
+        let result = self.boot_disk(&req, index, Disk::Keep).await;
+        let mut inner = self.inner.lock().await;
+        inner.busy.remove(id);
+        match result {
+            Ok(entry) => {
+                let info = entry.info.clone();
+                inner.parked.remove(id);
+                let inbound = inner.adopt_inbound(id, &info.tap);
+                inner.vms.insert(id.to_string(), entry);
+                drop(inner);
+                allow(&inbound).await;
+                tracing::info!(id, ip = %info.guest_ip, "stopped VM started again");
+                Ok(info)
+            }
+            Err(e) => {
+                inner.free_volumes(id);
+                Err(OpError::Failed(e.context(format!("starting VM {id} again"))))
+            }
+        }
+    }
+
+    /// Copies a volume. A VM that uses it is paused just for the copy.
+    pub async fn backup(&self, volume: &str, reason: &str) -> std::result::Result<BackupInfo, OpError> {
+        let Some(vol) = self.volumes.get(volume).await? else {
+            return Err(OpError::NotFound(format!("volume {volume} not found")));
+        };
+        let backup_id = new_backup_id(volume);
+        let (owner, ip) = {
+            let mut inner = self.claim_volume(volume).await?;
+            let owner = inner.volumes_in_use.get(volume).cloned().filter(|o| o != VOLUME_OP);
+            let running = owner.as_ref().and_then(|o| inner.vms.get_mut(o));
+            let ip = match running {
+                // Paused by hand: copied as it is, and left paused.
+                Some(e) => (e.info.state != "paused" && !e.vm.has_exited()).then(|| e.info.guest_ip.clone()),
+                None => None,
+            };
+            (owner, ip)
+        };
+
+        let copied = match (&owner, ip) {
+            (Some(owner), Some(ip)) => {
+                // Databases sync what they commit themselves; this is for ordinary files.
+                guest_sync(&ip).await;
+                self.copy_paused(owner, &backup_id, &vol).await
+            }
+            _ => self.backups.copy(&backup_id, &vol).await.map(|()| 0),
+        };
+        {
+            let mut inner = self.inner.lock().await;
+            match &owner {
+                Some(o) => {
+                    inner.busy.remove(o);
+                }
+                None => {
+                    inner.volumes_in_use.remove(volume);
+                }
+            }
+        }
+        Ok(self.backups.finish(&backup_id, &vol, reason, copied?).await?)
+    }
+
+    /// Returns how long the VM was paused, in ms.
+    async fn copy_paused(&self, owner: &str, backup_id: &str, vol: &VolumeInfo) -> Result<u64> {
+        let started = Instant::now();
+        {
+            let inner = self.inner.lock().await;
+            let e = inner.vms.get(owner).with_context(|| format!("VM {owner} stopped"))?;
+            e.vm.pause().await.with_context(|| format!("pausing VM {owner}"))?;
+        }
+        let copied = self.backups.copy(backup_id, vol).await;
+        let mut inner = self.inner.lock().await;
+        if let Some(e) = inner.vms.get_mut(owner) {
+            if let Err(err) = e.vm.resume().await {
+                // Never leave it frozen: a durable VM is booted again by the supervisor.
+                tracing::error!(vm = owner, error = %format!("{err:#}"), "could not resume the VM after a backup; killing it");
+                e.vm.kill();
+            }
+        }
+        copied.map(|()| started.elapsed().as_millis() as u64)
+    }
+
+    /// Replaces a volume's data with a backup's. The VM that uses it is stopped for it and
+    /// booted again. The data it replaces is backed up first (`pre-restore`).
+    pub async fn restore(&self, backup_id: &str) -> std::result::Result<RestoreResult, OpError> {
+        let Some(backup) = self.backups.get(backup_id).await? else {
+            return Err(OpError::NotFound(format!("backup {backup_id} not found")));
+        };
+        let volume = backup.volume.clone();
+        let op = async {
+            let previous = match self.volumes.get(&volume).await {
+                Ok(Some(vol)) => {
+                    let id = new_backup_id(&volume);
+                    self.backups.copy(&id, &vol).await?;
+                    Some(self.backups.finish(&id, &vol, "pre-restore", 0).await?)
+                }
+                Ok(None) => None,
+                Err(e) => {
+                    tracing::warn!(volume, error = %format!("{e:#}"), "the current data cannot be read; restoring over it");
+                    None
+                }
+            };
+            self.volumes.replace(&volume, &self.backups.path(backup_id), backup.size_mib, &backup.uuid).await?;
+            Ok(previous)
+        };
+        let (previous, restarted_vm) = self.volume_offline(&volume, op).await?;
+        tracing::info!(volume, backup = backup_id, "volume restored");
+        Ok(RestoreResult { restored: backup, previous, restarted_vm })
+    }
+
+    /// Grows a volume. The VM that uses it is stopped for it and booted again.
+    pub async fn resize_volume(&self, volume: &str, size_mib: u32) -> std::result::Result<VolumeInfo, OpError> {
+        match self.volumes.get(volume).await? {
+            None => return Err(OpError::NotFound(format!("volume {volume} not found"))),
+            Some(v) if size_mib < v.size_mib => {
+                return Err(OpError::Conflict(format!("volume {volume} is {} MiB; volumes can only grow", v.size_mib)));
+            }
+            Some(v) if size_mib == v.size_mib => return Ok(v),
+            Some(_) => {}
+        }
+        Ok(self.volume_offline(volume, self.volumes.resize(volume, size_mib)).await?.0)
+    }
+
+    /// Waits until no backup, restore or resize holds these volumes.
+    pub async fn wait_for_volumes(&self, volumes: &[String]) {
+        loop {
+            let held = {
+                let inner = self.inner.lock().await;
+                volumes.iter().any(|v| inner.volumes_in_use.get(v).is_some_and(|o| o == VOLUME_OP))
+            };
+            if !held {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
+    /// Waits for other operations on this volume, then marks the VM that uses it busy; if none
+    /// does, marks the volume itself as in use.
+    async fn claim_volume(&self, volume: &str) -> std::result::Result<tokio::sync::MutexGuard<'_, Inner>, OpError> {
+        loop {
+            let mut inner = self.inner.lock().await;
+            match inner.volumes_in_use.get(volume).cloned() {
+                None => {
+                    inner.volumes_in_use.insert(volume.to_string(), VOLUME_OP.into());
+                    return Ok(inner);
+                }
+                Some(o) if o != VOLUME_OP && !inner.busy.contains(&o) => {
+                    if inner.booting.contains(&o) {
+                        return Err(OpError::Conflict(format!("VM {o} is booting; try again when it is up")));
+                    }
+                    inner.busy.insert(o);
+                    return Ok(inner);
+                }
+                Some(_) => {}
+            }
+            drop(inner);
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
+    /// Runs `op` while no VM uses `volume`, then boots the VM again that did (also when `op`
+    /// failed). Returns that VM's id.
+    async fn volume_offline<T>(
+        &self,
+        volume: &str,
+        op: impl std::future::Future<Output = Result<T>>,
+    ) -> std::result::Result<(T, Option<String>), OpError> {
+        let (owner, entry) = {
+            let mut inner = self.claim_volume(volume).await?;
+            let owner = inner.volumes_in_use.get(volume).cloned().filter(|o| o != VOLUME_OP);
+            let entry = owner.as_ref().and_then(|o| inner.vms.remove(o));
+            if let Some(e) = &entry {
+                if e.req.durable {
+                    let mut info = e.info.clone();
+                    info.state = "restarting".into();
+                    info.pid = None;
+                    // The supervisor leaves busy VMs alone, so it does not boot it yet.
+                    let down = DownVm { info, req: e.req.clone(), failures: 0, retry_at: Instant::now(), last_error: None };
+                    inner.down.insert(e.info.id.clone(), down);
+                } else {
+                    inner.park(e);
+                }
+            }
+            (owner, entry)
+        };
+        if let Some(e) = entry {
+            if !e.req.durable {
+                revoke(&e.links).await;
+            }
+            let _ = e.vm.stop(self.cfg.stop_grace).await;
+        }
+        let result = op.await;
+
+        let mut inner = self.inner.lock().await;
+        let Some(owner) = owner else {
+            inner.volumes_in_use.remove(volume);
+            return Ok((result?, None));
+        };
+        inner.busy.remove(&owner);
+        if let Some(d) = inner.down.get_mut(&owner) {
+            d.retry_at = Instant::now();
+            d.failures = 0;
+            return Ok((result?, Some(owner)));
+        }
+        drop(inner);
+        let started = self.start_vm(&owner).await;
+        let value = result?;
+        started?;
+        Ok((value, Some(owner)))
     }
 
     /// On start: every saved durable VM is put back, down, with its index and volumes; the
@@ -494,6 +818,9 @@ impl AppState {
                 .iter_mut()
                 .filter(|(_, e)| e.req.durable)
                 .filter_map(|(id, e)| e.vm.has_exited().then(|| id.clone()))
+                .collect::<Vec<_>>()
+                .into_iter()
+                .filter(|id| !inner.busy.contains(id))
                 .collect();
             let mut stopped = Vec::new();
             for id in exited {
@@ -519,7 +846,7 @@ impl AppState {
             let due: Vec<String> = inner
                 .down
                 .iter()
-                .filter(|(id, d)| d.retry_at <= now && !inner.booting.contains(*id))
+                .filter(|(id, d)| d.retry_at <= now && !inner.booting.contains(*id) && !inner.busy.contains(*id))
                 .map(|(id, _)| id.clone())
                 .collect();
             for id in &due {
@@ -673,13 +1000,27 @@ impl AppState {
     /// Stops every VM on shutdown. Durable VMs shut down cleanly and keep their saved spec, so
     /// they come back when the host agent starts again; the others are gone for good.
     pub async fn shutdown_all(&self) {
-        let entries: Vec<VmEntry> = {
+        // Let a running backup, restore or resize finish (the HTTP server is already closed).
+        for _ in 0..600 {
+            let inner = self.inner.lock().await;
+            if inner.busy.is_empty() && !inner.volumes_in_use.values().any(|o| o == VOLUME_OP) {
+                break;
+            }
+            drop(inner);
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let (entries, parked) = {
             let mut inner = self.inner.lock().await;
             inner.used_indexes.clear();
             inner.volumes_in_use.clear();
             inner.down.clear();
-            inner.vms.drain().map(|(_, e)| e).collect()
+            let parked: Vec<ParkedVm> = inner.parked.drain().map(|(_, p)| p).collect();
+            (inner.vms.drain().map(|(_, e)| e).collect::<Vec<VmEntry>>(), parked)
         };
+        for p in parked {
+            let _ = tokio::fs::remove_dir_all(&p.info.work_dir).await;
+            let _ = network::delete_tap(&p.info.tap).await;
+        }
         let mut tasks = tokio::task::JoinSet::new();
         for e in entries {
             let grace = self.cfg.stop_grace;
@@ -688,6 +1029,10 @@ impl AppState {
                 let tap = e.info.tap.clone();
                 if e.req.durable {
                     let _ = e.vm.stop(grace).await;
+                } else if !e.req.volumes.is_empty() {
+                    // Not durable, but its volume is: let the app close its files.
+                    let _ = e.vm.stop(grace).await;
+                    let _ = tokio::fs::remove_dir_all(&e.info.work_dir).await;
                 } else {
                     let _ = e.vm.shutdown().await;
                     let _ = tokio::fs::remove_dir_all(&e.info.work_dir).await;
@@ -702,6 +1047,7 @@ impl AppState {
     /// of VMs that no longer exist (VMs don't survive a host agent restart, except durable
     /// ones, which have a saved spec). Volumes are never touched.
     pub async fn clean_leftovers(&self) {
+        self.backups.clean_partial().await;
         for (dir, suffix) in [(&self.cfg.artifacts_dir, ".ext4.partial"), (&self.cfg.work_dir, ".build")] {
             let Ok(mut entries) = tokio::fs::read_dir(dir).await else { continue };
             while let Ok(Some(e)) = entries.next_entry().await {
@@ -726,6 +1072,24 @@ impl AppState {
             }
         }
     }
+}
+
+/// What a VM's root disk is made from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Disk {
+    /// A new copy of its image, or its build artifact.
+    Fresh,
+    /// The disk it already has (it was stopped, not removed).
+    Keep,
+}
+
+fn stopped_info(info: &VmInfo) -> VmInfo {
+    VmInfo { state: "stopped".into(), pid: None, ..info.clone() }
+}
+
+fn new_backup_id(volume: &str) -> String {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+    format!("{volume}-{}", now.as_millis())
 }
 
 async fn allow(links: &[ActiveLink]) {
@@ -806,6 +1170,8 @@ async fn move_file(from: &Path, to: &Path) -> Result<()> {
 pub struct GuestHealth {
     pub app_active: bool,
     pub app_restarts: Option<u32>,
+    /// Processes killed because the VM ran out of memory (0 also for an older guest agent).
+    pub oom_kills: u64,
 }
 
 /// Does `ip:port` accept a TCP connection from the host?
@@ -818,8 +1184,20 @@ pub async fn tcp_open(ip: &str, port: u16) -> std::result::Result<(), String> {
     }
 }
 
+/// Asks the guest to write its cached file data to the disks. Best effort: an older guest agent
+/// does not know it.
+async fn guest_sync(ip: &str) {
+    if guest_fetch(ip, "/sync", Duration::from_secs(10)).await.is_none() {
+        tracing::debug!(ip, "the guest agent did not sync");
+    }
+}
+
 /// `GET path` on the guest agent; returns the JSON body.
 pub async fn guest_get(ip: &str, path: &str) -> Option<serde_json::Value> {
+    guest_fetch(ip, path, Duration::from_secs(2)).await
+}
+
+async fn guest_fetch(ip: &str, path: &str, timeout: Duration) -> Option<serde_json::Value> {
     let addr: SocketAddr = format!("{ip}:{GUEST_AGENT_PORT}").parse().ok()?;
     let fetch = async {
         let mut stream = TcpStream::connect(addr).await.ok()?;
@@ -831,7 +1209,7 @@ pub async fn guest_get(ip: &str, path: &str) -> Option<serde_json::Value> {
         stream.read_to_end(&mut buf).await.ok()?;
         parse_http_json(&buf)
     };
-    tokio::time::timeout(Duration::from_secs(2), fetch).await.ok().flatten()
+    tokio::time::timeout(timeout, fetch).await.ok().flatten()
 }
 
 pub async fn guest_health(ip: &str) -> Option<GuestHealth> {
@@ -839,7 +1217,22 @@ pub async fn guest_health(ip: &str) -> Option<GuestHealth> {
     Some(GuestHealth {
         app_active: v["app_active"].as_bool().unwrap_or(false),
         app_restarts: v["app_restarts"].as_u64().map(|n| n as u32),
+        oom_kills: v["oom_kills"].as_u64().unwrap_or(0),
     })
+}
+
+/// Did Node stop with its "heap out of memory" error? Looks at the end of the VM's console.
+pub async fn node_heap_exhausted(console: &Path) -> bool {
+    const TAIL: u64 = 256 * 1024;
+    let read = async {
+        let mut f = tokio::fs::File::open(console).await?;
+        let len = f.metadata().await?.len();
+        f.seek(std::io::SeekFrom::Start(len.saturating_sub(TAIL))).await?;
+        let mut buf = Vec::new();
+        f.take(TAIL).read_to_end(&mut buf).await?;
+        std::io::Result::Ok(buf)
+    };
+    read.await.is_ok_and(|b| String::from_utf8_lossy(&b).contains("JavaScript heap out of memory"))
 }
 
 fn parse_http_json(response: &[u8]) -> Option<serde_json::Value> {
@@ -859,6 +1252,17 @@ mod tests {
         assert_eq!(v["app_active"], true);
         assert_eq!(v["app_restarts"], 3);
         assert!(parse_http_json(b"garbage").is_none());
+    }
+
+    #[tokio::test]
+    async fn a_node_heap_error_is_found_in_the_console() {
+        let path = std::env::temp_dir().join(format!("ca-console-{}", std::process::id()));
+        std::fs::write(&path, "x".repeat(300 * 1024) + "\nFATAL ERROR: Reached heap limit Allocation failed - JavaScript heap out of memory\n").unwrap();
+        assert!(node_heap_exhausted(&path).await);
+        std::fs::write(&path, "listening on 3000\n").unwrap();
+        assert!(!node_heap_exhausted(&path).await);
+        std::fs::remove_file(&path).unwrap();
+        assert!(!node_heap_exhausted(&path).await);
     }
 
     fn output(code: Option<i32>, log: &str) -> builder::BuildOutput {
@@ -903,6 +1307,7 @@ mod tests {
             images_dir: dir.join("ca-test-images"),
             artifacts_dir: dir.join("ca-test-artifacts"),
             volumes_dir: dir.join("ca-test-volumes"),
+            backups_dir: dir.join("ca-test-backups"),
             specs_dir: dir.join("ca-test-specs"),
             stop_grace: Duration::from_secs(1),
             guest_agent_bin: None,
@@ -925,6 +1330,25 @@ mod tests {
         st.release("shop-postgres", 7, None).await;
         assert_eq!(st.reserve("again", None, &vol).await, Ok(2));
         assert_eq!(st.reserve("next", Some(7), &[]).await, Ok(7));
+    }
+
+    #[tokio::test]
+    async fn one_operation_at_a_time_on_a_volume() {
+        let st = test_state();
+        drop(st.claim_volume("kept").await.unwrap_or_else(|_| panic!("free")));
+        // Nothing can attach it meanwhile, and a second operation waits.
+        assert!(matches!(st.reserve("shop-postgres", None, &["kept".into()]).await, Err(ReserveError::VolumeBusy(_))));
+        let wait = tokio::time::timeout(Duration::from_millis(250), st.claim_volume("kept")).await;
+        assert!(wait.is_err(), "waits for the first one");
+        st.inner.lock().await.volumes_in_use.remove("kept");
+        assert!(st.claim_volume("kept").await.is_ok());
+
+        // A VM that is booting can't be paused or stopped.
+        st.reserve("app-1", None, &["files".into()]).await.unwrap();
+        assert!(matches!(st.claim_volume("files").await, Err(OpError::Conflict(_))));
+        assert!(matches!(st.stop_vm("app-1").await, Err(OpError::Conflict(_))));
+        assert!(matches!(st.stop_vm("nope").await, Err(OpError::NotFound(_))));
+        assert!(matches!(st.start_vm("nope").await, Err(OpError::NotFound(_))));
     }
 
     #[test]

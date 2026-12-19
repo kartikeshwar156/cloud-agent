@@ -2,13 +2,13 @@
 
 use anyhow::{Context, Result};
 use proto::{
-    error_code, BuildRequest, BuildResult, CreateVmRequest, LogsResponse, ReadyResponse, VmInfo, VolumeInfo,
-    VolumeRequest,
+    error_code, BackupInfo, BuildRequest, BuildResult, CreateBackupRequest, CreateVmRequest, LogsResponse,
+    ReadyResponse, ResizeVolumeRequest, RestoreResult, VmInfo, VolumeInfo, VolumeRequest,
 };
 use reqwest::{Response, StatusCode};
 use serde::de::DeserializeOwned;
 
-use crate::error::Coded;
+use crate::error::{Coded, Refused};
 
 pub async fn create_vm(http: &reqwest::Client, agent_url: &str, req: &CreateVmRequest) -> Result<VmInfo> {
     let resp = http
@@ -105,6 +105,72 @@ pub async fn delete_volume(http: &reqwest::Client, agent_url: &str, id: &str) ->
         return Ok(false);
     }
     Err(agent_error(resp).await.context(format!("deleting volume {id}")))
+}
+
+/// None: there is no such volume.
+pub async fn get_volume(http: &reqwest::Client, agent_url: &str, id: &str) -> Result<Option<VolumeInfo>> {
+    let resp = send(http.get(format!("{agent_url}/volumes/{id}")), agent_url).await?;
+    if resp.status() == StatusCode::NOT_FOUND {
+        return Ok(None);
+    }
+    json(resp).await.map(Some)
+}
+
+pub async fn list_volumes(http: &reqwest::Client, agent_url: &str) -> Result<Vec<VolumeInfo>> {
+    json(send(http.get(format!("{agent_url}/volumes")), agent_url).await?).await
+}
+
+/// Grows a volume; the VM that uses it is booted again.
+pub async fn resize_volume(http: &reqwest::Client, agent_url: &str, id: &str, size_mib: u32) -> Result<VolumeInfo> {
+    let req = http.post(format!("{agent_url}/volumes/{id}/resize")).json(&ResizeVolumeRequest { size_mib });
+    json_or_refused(send(req, agent_url).await?).await
+}
+
+/// Newest first, of every volume on the host.
+pub async fn list_backups(http: &reqwest::Client, agent_url: &str) -> Result<Vec<BackupInfo>> {
+    json(send(http.get(format!("{agent_url}/backups")), agent_url).await?).await
+}
+
+pub async fn create_backup(http: &reqwest::Client, agent_url: &str, volume: &str, reason: &str) -> Result<BackupInfo> {
+    let body = CreateBackupRequest { volume: volume.into(), reason: reason.into() };
+    json_or_refused(send(http.post(format!("{agent_url}/backups")).json(&body), agent_url).await?).await
+}
+
+/// Replaces the volume's data with the backup's; the VM that uses it is booted again.
+pub async fn restore_backup(http: &reqwest::Client, agent_url: &str, id: &str) -> Result<RestoreResult> {
+    json_or_refused(send(http.post(format!("{agent_url}/backups/{id}/restore")), agent_url).await?).await
+}
+
+/// Succeeds if it is gone afterwards.
+pub async fn delete_backup(http: &reqwest::Client, agent_url: &str, id: &str) -> Result<()> {
+    let resp = send(http.delete(format!("{agent_url}/backups/{id}")), agent_url).await?;
+    if resp.status().is_success() || resp.status() == StatusCode::NOT_FOUND {
+        return Ok(());
+    }
+    Err(agent_error(resp).await)
+}
+
+/// Stops an app VM but keeps its disk and IP, so [`start_vm`] can bring it back.
+pub async fn stop_vm(http: &reqwest::Client, agent_url: &str, id: &str) -> Result<VmInfo> {
+    json(send(http.post(format!("{agent_url}/vms/{id}/stop")), agent_url).await?).await
+}
+
+pub async fn start_vm(http: &reqwest::Client, agent_url: &str, id: &str) -> Result<VmInfo> {
+    json(send(http.post(format!("{agent_url}/vms/{id}/start")), agent_url).await?).await
+}
+
+async fn send(req: reqwest::RequestBuilder, agent_url: &str) -> Result<Response> {
+    req.send().await.with_context(|| format!("calling the host agent at {agent_url}"))
+}
+
+async fn json_or_refused<T: DeserializeOwned>(resp: Response) -> Result<T> {
+    let status = resp.status();
+    if !matches!(status, StatusCode::BAD_REQUEST | StatusCode::NOT_FOUND | StatusCode::CONFLICT) {
+        return json(resp).await;
+    }
+    let text = resp.text().await.unwrap_or_default();
+    let body: serde_json::Value = serde_json::from_str(&text).unwrap_or_default();
+    Err(Refused { status, message: body["error"].as_str().map(str::to_owned).unwrap_or(text) }.into())
 }
 
 pub async fn list_vms(http: &reqwest::Client, agent_url: &str) -> Result<Vec<VmInfo>> {

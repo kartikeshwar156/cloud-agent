@@ -30,6 +30,14 @@ pub struct Config {
     /// How long a database VM has to become ready (its first boot creates the database).
     /// Env `CA_SERVICE_TIMEOUT_SECS` (120).
     pub service_timeout: Duration,
+    /// Back up every volume this often. Zero: only by hand. Env `CA_BACKUP_INTERVAL_SECS` (0).
+    pub backup_interval: Duration,
+    /// Backups older than this are deleted, but never a volume's newest one. 0: keep them all.
+    /// Env `CA_BACKUP_KEEP_DAYS` (7).
+    pub backup_keep_days: u64,
+    /// The largest app VM a user may ask for. Env `CA_MAX_APP_MEM_MIB` (4096), `CA_MAX_APP_VCPUS` (4).
+    pub max_app_mem_mib: u32,
+    pub max_app_vcpus: u8,
     /// Encrypts stored secrets (database passwords). Env `CA_SECRET_KEY` (64 hex chars), else
     /// the file `CA_SECRET_KEY_FILE` (default `~/.config/cloud-agent/secret.key`, created once).
     pub secret_key: SecretKey,
@@ -69,6 +77,11 @@ impl Config {
             worker_stable: Duration::from_secs(num("CA_WORKER_STABLE_SECS", 10)?),
             build_timeout: Duration::from_secs(num("CA_BUILD_TIMEOUT_SECS", 900)?.max(1)),
             service_timeout: Duration::from_secs(num("CA_SERVICE_TIMEOUT_SECS", 120)?.max(1)),
+            backup_interval: Duration::from_secs(num("CA_BACKUP_INTERVAL_SECS", 0)?),
+            backup_keep_days: num("CA_BACKUP_KEEP_DAYS", 7)?,
+            max_app_mem_mib: num("CA_MAX_APP_MEM_MIB", 4096)?.clamp(128, 1024 * 1024) as u32,
+            // Firecracker allows at most 32.
+            max_app_vcpus: num("CA_MAX_APP_VCPUS", 4)?.clamp(1, 32) as u8,
             secret_key: match var("CA_SECRET_KEY") {
                 Some(hex) => SecretKey::from_hex(&hex).context("CA_SECRET_KEY")?,
                 None => SecretKey::load_or_create(

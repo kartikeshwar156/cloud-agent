@@ -3,18 +3,19 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post};
 use axum::{middleware, Json, Router};
 use proto::{
-    error_code, AddServiceRequest, CreateProjectRequest, DeployRequest, Deployment, DeploymentLogs, DeploymentStatus,
-    LogKind, LogsResponse, Project, ServiceInfo, ServiceKind, WorkloadKind,
+    error_code, AddServiceRequest, AppVolumeInfo, AppVolumeRequest, CreateProjectRequest, DeployRequest, Deployment,
+    DeploymentLogs, DeploymentStatus, LogKind, LogsResponse, Project, ProjectBackup, ProjectBackupRequest,
+    ResizeRequest, RestoreResult, ServiceInfo, ServiceKind, WorkloadKind,
 };
 use serde::Deserialize;
 use serde_json::json;
 
 use crate::error::{ApiResult, AppError};
 use crate::reconcile::Report;
-use crate::{auth, db, dbvm, deploy, hostagent, jobs, reconcile, AppState};
+use crate::{appvolume, auth, backups, db, dbvm, deploy, hostagent, jobs, reconcile, AppState};
 
 pub fn router(state: AppState) -> Router {
     Router::new()
@@ -28,6 +29,12 @@ pub fn router(state: AppState) -> Router {
         .route("/projects/{name}/services", get(list_services).post(add_service))
         .route("/projects/{name}/services/{kind}", get(get_service).delete(remove_service))
         .route("/projects/{name}/services/{kind}/logs", get(service_logs))
+        .route("/projects/{name}/services/{kind}/resize", post(resize_service))
+        .route("/projects/{name}/volume", get(get_volume).put(put_volume).delete(remove_volume))
+        .route("/projects/{name}/volume/resize", post(resize_volume))
+        .route("/projects/{name}/backups", get(list_backups).post(create_backups))
+        .route("/projects/{name}/backups/{id}", delete(delete_backup))
+        .route("/projects/{name}/backups/{id}/restore", post(restore_backup))
         .route("/admin/reconcile", post(reconcile_now))
         .route_layer(middleware::from_fn_with_state(state.clone(), auth::require_token))
         .route("/health", get(|| async { Json(json!({ "ok": true })) }))
@@ -85,12 +92,7 @@ async fn delete_project(
     Query(q): Query<DeleteQuery>,
 ) -> ApiResult<StatusCode> {
     project(&st, &name).await?;
-    if jobs::has_running(&st.db, &name).await? {
-        return Err(AppError::new(
-            StatusCode::CONFLICT,
-            format!("a deploy of {name} is in progress; try again when it finishes"),
-        ));
-    }
+    no_deploy_running(&st, &name).await?;
     jobs::cancel_queued(&st.db, &name).await?;
     deploy::stop_current(&st, &name).await?;
     // Failed deployments keep their VM for logs; remove those too before the rows go away.
@@ -108,6 +110,7 @@ async fn delete_project(
         for engine in &services::vm::ENGINES {
             dbvm::delete_kept_data(&st, &name, engine).await?;
         }
+        appvolume::delete_data(&st, &name).await?;
     }
     db::delete_project(&st.db, &name).await?;
     Ok(StatusCode::NO_CONTENT)
@@ -126,8 +129,12 @@ async fn deploy(
             .code(error_code::NO_START_COMMAND)
             .hint("deploy again with start_command, e.g. \"node server.js\" or \"python3 app.py\""));
     }
-    if req.vcpus == Some(0) || req.mem_mib.is_some_and(|m| m < 128) {
-        return Err(bad_request("need vcpus >= 1 and mem_mib >= 128"));
+    let (max_mem, max_vcpus) = (st.cfg.max_app_mem_mib, st.cfg.max_app_vcpus);
+    if req.mem_mib.is_some_and(|m| !(128..=max_mem).contains(&m)) {
+        return Err(bad_request(&format!("memory must be 128 to {max_mem} MB")));
+    }
+    if req.vcpus.is_some_and(|c| !(1..=max_vcpus).contains(&c)) {
+        return Err(bad_request(&format!("cpus must be 1 to {max_vcpus}")));
     }
     if req.kind == Some(WorkloadKind::Service) {
         return Err(bad_request("kind service is for the project's database VMs; deploy an app as web or worker"));
@@ -135,6 +142,7 @@ async fn deploy(
     if req.kind == Some(WorkloadKind::Worker) && req.port.is_some() {
         return Err(bad_request("a worker has no port; drop port, or deploy with kind web"));
     }
+    db::save_app_size(&st.db, &name, req.mem_mib, req.vcpus).await?;
     // Also the VM id: name (<= 32) + '-' + 13-digit millis stays within the host agent's 48.
     let id = format!("{name}-{}", unix_millis());
     let deployment = jobs::enqueue_deploy(&st.db, &name, &id, &req).await?;
@@ -311,9 +319,7 @@ async fn remove_service(
     Query(q): Query<DeleteQuery>,
 ) -> ApiResult<StatusCode> {
     project(&st, &name).await?;
-    if jobs::has_running(&st.db, &name).await? {
-        return Err(AppError::new(StatusCode::CONFLICT, format!("a deploy of {name} is in progress; try again when it finishes")));
-    }
+    no_deploy_running(&st, &name).await?;
     let kind = service_kind(&kind)?;
     if q.delete_data && db::get_service(&st.db, &name, kind).await?.is_none() {
         if let Some(engine) = services::vm::engine(kind) {
@@ -345,8 +351,181 @@ async fn service_logs(
     Ok(Json(logs))
 }
 
+/// Grows the database's volume; its VM restarts (a few seconds without the database).
+async fn resize_service(
+    State(st): State<AppState>,
+    Path((name, kind)): Path<(String, String)>,
+    Json(req): Json<ResizeRequest>,
+) -> ApiResult<Json<ServiceInfo>> {
+    project(&st, &name).await?;
+    no_deploy_running(&st, &name).await?;
+    let kind = service_kind(&kind)?;
+    let row = service_row(&st, &name, kind).await?;
+    if row.volume.is_none() {
+        return Err(bad_request(&format!("the {} service of {name} has no volume (mode {})", row.kind, row.mode)));
+    }
+    dbvm::resize(&st, &row, req.size_mib).await?;
+    let row = service_row(&st, &name, kind).await?;
+    Ok(Json(dbvm::info(&st, &row).await))
+}
+
+// ---------------------------------------------------------------- app volume
+
+async fn volume_row(st: &AppState, name: &str) -> ApiResult<db::AppVolumeRow> {
+    project(st, name).await?;
+    db::get_app_volume(&st.db, name).await?.ok_or_else(|| {
+        AppError::new(StatusCode::NOT_FOUND, format!("{name} has no volume"))
+            .hint(format!("add one: ca volume {name} add /data --size 1G"))
+    })
+}
+
+async fn get_volume(State(st): State<AppState>, Path(name): Path<String>) -> ApiResult<Json<AppVolumeInfo>> {
+    let row = volume_row(&st, &name).await?;
+    Ok(Json(appvolume::info(&st, &row).await))
+}
+
+/// Adds the volume, or changes its mount point or size. The next deploy mounts it. Data kept by
+/// an earlier removal is found again.
+async fn put_volume(
+    State(st): State<AppState>,
+    Path(name): Path<String>,
+    Json(req): Json<AppVolumeRequest>,
+) -> ApiResult<Json<AppVolumeInfo>> {
+    project(&st, &name).await?;
+    let mount = appvolume::check_mount(&req.mount).map_err(|e| bad_request(&e))?;
+    no_deploy_running(&st, &name).await?;
+    let host = match dbvm::host_of(&st, &name).await? {
+        Some(h) => st.scheduler.lock().await.get(&h).cloned(),
+        None => st.scheduler.lock().await.pick().cloned(),
+    }
+    .ok_or_else(|| AppError::new(StatusCode::SERVICE_UNAVAILABLE, "no host has free capacity").code(error_code::NO_CAPACITY))?;
+    let row = appvolume::put(&st, &name, &mount, req.size_mib, &host).await?;
+    Ok(Json(appvolume::info(&st, &row).await))
+}
+
+async fn resize_volume(
+    State(st): State<AppState>,
+    Path(name): Path<String>,
+    Json(req): Json<ResizeRequest>,
+) -> ApiResult<Json<AppVolumeInfo>> {
+    let row = volume_row(&st, &name).await?;
+    no_deploy_running(&st, &name).await?;
+    appvolume::resize(&st, &row, req.size_mib).await?;
+    Ok(Json(appvolume::info(&st, &volume_row(&st, &name).await?).await))
+}
+
+/// The app keeps it until the next deploy or stop. The data is kept unless `delete_data=true`,
+/// which needs the app stopped.
+async fn remove_volume(
+    State(st): State<AppState>,
+    Path(name): Path<String>,
+    Query(q): Query<DeleteQuery>,
+) -> ApiResult<StatusCode> {
+    project(&st, &name).await?;
+    no_deploy_running(&st, &name).await?;
+    if q.delete_data {
+        if let Some(vm) = appvolume::attached_to(&st, &name).await? {
+            return Err(AppError::new(StatusCode::CONFLICT, format!("the volume is in use by the running app (VM {vm})"))
+                .hint(format!("stop it first: ca stop {name}")));
+        }
+        if !appvolume::delete_data(&st, &name).await? {
+            volume_row(&st, &name).await?; // 404 if there was nothing at all
+        }
+    } else {
+        volume_row(&st, &name).await?;
+    }
+    db::delete_app_volume(&st.db, &name).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+// ---------------------------------------------------------------- backups
+
+async fn list_backups(State(st): State<AppState>, Path(name): Path<String>) -> ApiResult<Json<Vec<ProjectBackup>>> {
+    let list = backups::list(&st, &name).await?;
+    if list.is_empty() {
+        project(&st, &name).await?; // a deleted project is only known by its backups
+    }
+    Ok(Json(list))
+}
+
+/// Backs up now and waits: one source, or all of the project's databases and its volume.
+async fn create_backups(
+    State(st): State<AppState>,
+    Path(name): Path<String>,
+    Json(req): Json<ProjectBackupRequest>,
+) -> ApiResult<(StatusCode, Json<Vec<ProjectBackup>>)> {
+    project(&st, &name).await?;
+    no_deploy_running(&st, &name).await?;
+    let source = req.source.as_deref().map(backup_source).transpose()?;
+    let mut sources = backups::sources(&st, &name).await?;
+    if let Some(wanted) = &source {
+        sources.retain(|s| s.source == *wanted);
+    }
+    if sources.is_empty() {
+        let what = source.unwrap_or_else(|| "database and no volume".into());
+        return Err(AppError::new(StatusCode::NOT_FOUND, format!("{name} has no {what} to back up")));
+    }
+    let mut out = Vec::new();
+    for s in &sources {
+        out.push(backups::create(&st, s, "manual").await?);
+    }
+    Ok((StatusCode::CREATED, Json(out)))
+}
+
+/// `valkey` -> `redis`, as in the service routes; `volume` stays.
+fn backup_source(s: &str) -> ApiResult<String> {
+    if s == backups::VOLUME {
+        return Ok(s.into());
+    }
+    let kind = db::parse_kind(s).filter(|k| services::vm::engine(*k).is_some());
+    kind.map(db::kind_str)
+        .ok_or_else(|| bad_request(&format!("unknown backup source {s:?}; use postgres, redis, mysql, mongo or volume")))
+}
+
+async fn find_backup(st: &AppState, name: &str, id: &str) -> ApiResult<ProjectBackup> {
+    backups::list(st, name).await?.into_iter().find(|b| b.backup.id == id).ok_or_else(|| {
+        AppError::new(StatusCode::NOT_FOUND, format!("{name} has no backup {id}")).hint(format!("list them: ca backups {name}"))
+    })
+}
+
+async fn delete_backup(
+    State(st): State<AppState>,
+    Path((name, id)): Path<(String, String)>,
+) -> ApiResult<StatusCode> {
+    let b = find_backup(&st, &name, &id).await?;
+    let agent = deploy::agent_url_for(&st, Some(&b.host)).await;
+    hostagent::delete_backup(&st.http, &agent, &id).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Replaces the data with the backup's; the current data is backed up first. The VM that uses it
+/// restarts. Waits until a database is ready again.
+async fn restore_backup(
+    State(st): State<AppState>,
+    Path((name, id)): Path<(String, String)>,
+) -> ApiResult<Json<RestoreResult>> {
+    let b = find_backup(&st, &name, &id).await?;
+    no_deploy_running(&st, &name).await?;
+    Ok(Json(backups::restore(&st, &name, &b).await?))
+}
+
 async fn reconcile_now(State(st): State<AppState>) -> ApiResult<Json<Report>> {
     Ok(Json(reconcile::run_once(&st).await?))
+}
+
+/// 409 while a deploy runs. One that is already settled (`running`, `failed`) may still be
+/// removing the previous VM: that takes seconds, so wait for it.
+async fn no_deploy_running(st: &AppState, name: &str) -> ApiResult<()> {
+    for _ in 0..300 {
+        if !jobs::has_running(&st.db, name).await? {
+            return Ok(());
+        }
+        if db::latest_deployment(&st.db, name).await?.is_some_and(|d| d.status().in_progress()) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    Err(AppError::new(StatusCode::CONFLICT, format!("a deploy of {name} is in progress; try again when it finishes")))
 }
 
 async fn project(st: &AppState, name: &str) -> ApiResult<Project> {

@@ -79,7 +79,7 @@ pub async fn provision(
     };
 
     let started = Instant::now();
-    let (vm, created) = ensure_vm(st, project, &engine, host).await?;
+    let (vm, size_mib, created) = ensure_vm(st, project, &engine, host).await?;
     if let Some(d) = deployment {
         let what = if created { "created" } else { "found" };
         db::event(&st.db, d, format!("{}: {what} database VM {} at {}:{}; waiting until it is ready", engine.name, vm.id, vm.guest_ip, engine.port)).await;
@@ -97,7 +97,7 @@ pub async fn provision(
         engine.image,
         names.join(", ")
     );
-    record(st, project, &engine, host, &vm, names, true, &detail).await?;
+    record(st, project, &engine, host, &vm, size_mib, names, true, &detail).await?;
     if let Some(d) = deployment {
         db::event(&st.db, d, format!("{}: ready after {:.1}s", engine.name, started.elapsed().as_secs_f64())).await;
     }
@@ -113,20 +113,23 @@ async fn password(st: &AppState, project: &str, kind: ServiceKind) -> Result<Str
 }
 
 /// The volume and the durable VM exist on `host` (created if needed, on the old network index).
-/// `bool`: the VM was created now. Does not wait for it to be ready.
-pub async fn ensure_vm(st: &AppState, project: &str, engine: &Engine, host: &Host) -> Result<(VmInfo, bool)> {
+/// Also returns the volume's size in MiB, and whether the VM was created now. Does not wait for
+/// it to be ready.
+pub async fn ensure_vm(st: &AppState, project: &str, engine: &Engine, host: &Host) -> Result<(VmInfo, u32, bool)> {
     let agent = host.agent_url.as_str();
     let id = engine.vm_id(project);
     let password = password(st, project, engine.kind).await?;
     let row = db::get_service(&st.db, project, engine.kind).await?;
     let size_mib = row.as_ref().and_then(|r| r.size_mib).map_or(engine.volume_mib, |s| s as u32);
 
-    hostagent::create_volume(&st.http, agent, &VolumeRequest { id: id.clone(), size_mib })
+    // A volume kept from before may be larger than asked: its real size counts.
+    let size_mib = hostagent::create_volume(&st.http, agent, &VolumeRequest { id: id.clone(), size_mib })
         .await
-        .map_err(|e| Coded::err(error_code::SERVICE_FAILED, format!("creating volume {id}: {e:#}")))?;
+        .map_err(|e| Coded::err(error_code::SERVICE_FAILED, format!("creating volume {id}: {e:#}")))?
+        .size_mib;
 
     if let Some(vm) = hostagent::get_vm(&st.http, agent, &id).await? {
-        return Ok((vm, false));
+        return Ok((vm, size_mib, false));
     }
     let req = CreateVmRequest {
         id: id.clone(),
@@ -147,14 +150,14 @@ pub async fn ensure_vm(st: &AppState, project: &str, engine: &Engine, host: &Hos
     match hostagent::create_vm(&st.http, agent, &req).await {
         Ok(vm) => {
             let detail = format!("database VM {id} is starting");
-            record(st, project, engine, host, &vm, vec![], false, &detail).await?;
+            record(st, project, engine, host, &vm, size_mib, vec![], false, &detail).await?;
             tracing::info!(project, vm = %id, ip = %vm.guest_ip, "database VM created");
-            Ok((vm, true))
+            Ok((vm, size_mib, true))
         }
         Err(e) => {
             // Another request may have created it meanwhile.
             if let Some(vm) = hostagent::get_vm(&st.http, agent, &id).await? {
-                return Ok((vm, false));
+                return Ok((vm, size_mib, false));
             }
             if Coded::find(&e).is_some() {
                 return Err(e); // image_missing: says which image to build
@@ -164,7 +167,7 @@ pub async fn ensure_vm(st: &AppState, project: &str, engine: &Engine, host: &Hos
     }
 }
 
-async fn wait_ready(st: &AppState, project: &str, engine: &Engine, host: &Host, vm: &VmInfo) -> Result<()> {
+pub async fn wait_ready(st: &AppState, project: &str, engine: &Engine, host: &Host, vm: &VmInfo) -> Result<()> {
     let deadline = Instant::now() + st.cfg.service_timeout;
     let mut last: String;
     loop {
@@ -197,14 +200,11 @@ async fn record(
     engine: &Engine,
     host: &Host,
     vm: &VmInfo,
+    size_mib: u32,
     env_names: Vec<String>,
     ready: bool,
     detail: &str,
 ) -> Result<()> {
-    let size_mib = db::get_service(&st.db, project, engine.kind)
-        .await?
-        .and_then(|r| r.size_mib)
-        .map_or(engine.volume_mib, |s| s as u32);
     let env_names = if env_names.is_empty() {
         db::get_service(&st.db, project, engine.kind).await?.map(|r| r.env_names.0).unwrap_or_default()
     } else {
@@ -236,7 +236,7 @@ async fn record(
 /// created again, on its volume and its old IP. Does not wait for it. Returns whether it acted.
 pub async fn repair(st: &AppState, row: &ServiceRow, host: &Host) -> Result<bool> {
     let Some(engine) = row.kind().and_then(services::vm::engine) else { return Ok(false) };
-    let (vm, created) = ensure_vm(st, &row.project, &engine, host).await?;
+    let (vm, _, created) = ensure_vm(st, &row.project, &engine, host).await?;
     if created {
         tracing::warn!(project = %row.project, vm = %vm.id, ip = %vm.guest_ip, "database VM was missing; created it again on its volume");
     }
@@ -318,8 +318,35 @@ pub async fn info(st: &AppState, row: &ServiceRow) -> ServiceInfo {
     }
 }
 
-/// The host a project's database VMs run on (the app must run there too: links are local).
+/// Grows a database's volume. Its VM is stopped for it and booted again; waits until it is ready.
+pub async fn resize(st: &AppState, row: &ServiceRow, size_mib: u32) -> Result<()> {
+    let (Some(kind), Some(volume)) = (row.kind(), &row.volume) else {
+        anyhow::bail!("the {} service of {} has no volume", row.kind, row.project);
+    };
+    let agent = deploy::agent_url_for(st, row.host.as_deref()).await;
+    let resized = hostagent::resize_volume(&st.http, &agent, volume, size_mib).await?;
+    db::set_service_size(&st.db, &row.project, kind, resized.size_mib).await?;
+    wait_ready_again(st, row).await
+}
+
+/// After its VM was stopped for a restore or a resize.
+pub async fn wait_ready_again(st: &AppState, row: &ServiceRow) -> Result<()> {
+    let (Some(engine), Some(vm_id)) = (row.kind().and_then(services::vm::engine), &row.vm_id) else { return Ok(()) };
+    let host = match &row.host {
+        Some(h) => st.scheduler.lock().await.get(h).cloned(),
+        None => None,
+    }
+    .with_context(|| format!("the host of {vm_id} is not known"))?;
+    let Some(vm) = hostagent::get_vm(&st.http, &host.agent_url, vm_id).await? else { return Ok(()) };
+    wait_ready(st, &row.project, &engine, &host, &vm).await
+}
+
+/// The host a project's database VMs and app volume are on. The app must run there too: links
+/// and disks are local.
 pub async fn host_of(st: &AppState, project: &str) -> Result<Option<String>> {
+    if let Some(v) = db::get_app_volume(&st.db, project).await? {
+        return Ok(Some(v.host));
+    }
     Ok(db::list_services(&st.db, project)
         .await
         .context("reading the project's services")?

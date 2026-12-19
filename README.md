@@ -23,7 +23,7 @@ Firecracker microVM. Written in Rust. See `Startup_Plan_Agent_Cloud.md` for the 
                          └─► microVM: systemd → ca-net, ca-app (your app), ca-guest (:9000)
                                 ▲ health check: app port from the host (web) / ca-app stays up (worker)
                                 │ link (iptables CA-LINKS: one port, app VM → its database VM only)
-                             database microVM (durable): ca-postgres / ca-valkey, data on a volume
+                             database microVM (durable): ca-postgres / ca-mysql / …, data on a volume
 ```
 
 ## What works and what is stubbed
@@ -43,9 +43,10 @@ Firecracker microVM. Written in Rust. See `Startup_Plan_Agent_Cloud.md` for the 
 | Health checks (web: port answers; worker: stays up); old deployment serves until the new one is healthy | `crates/api` | working |
 | A database VM per project: PostgreSQL 18 + pgvector, Valkey 9; passwords encrypted (AES-256-GCM); repaired by reconcile | `crates/api` (`dbvm.rs`, `secrets.rs`), `crates/services` | working (one host) |
 | Shared Postgres per project (role + database), the Phase 1 way | `crates/services` | working with `CA_SERVICES_MODE=shared` |
-| FerretDB (Mongo), MySQL, backups, S3 storage, email, app auth | `crates/services` | planned; stubs with a written plan |
+| Backups (by hand; daily is off by default; restore), app volumes, resizing | `crates/hostagent`, `crates/api` | working |
+| S3 storage, email, app auth | `crates/services` | planned; stubs with a written plan |
 | Platform OAuth 2.1 (needed for remote MCP connectors) | `crates/api/src/auth.rs` | shared bearer token for now |
-| MCP server (stdio) | `crates/mcp` | working, 12 tools |
+| MCP server (stdio) | `crates/mcp` | working, 16 tools |
 | CLI `ca` (`--format json`, exit codes 0 live / 1 failed / 2 needs input) | `crates/cli` | working |
 | Guest agent `/health`, `/ready?check=tcp:PORT` | `guest` | working (TCP; vsock is the next step) |
 | Scheduler | `crates/scheduler` | single host |
@@ -210,7 +211,8 @@ Manual checks per phase (real Firecracker, needs sudo) are in `phase_Tests/`.
 | `CA_WORK_DIR` | host agent | `/var/lib/cloud-agent/vms` |
 | `CA_IMAGES_DIR` | host agent, `images/build-runtime.sh` | `/var/lib/cloud-agent/images` |
 | `CA_ARTIFACTS_DIR` | host agent | `/var/lib/cloud-agent/artifacts` |
-| `CA_VOLUMES_DIR` | host agent | `/var/lib/cloud-agent/volumes` (database data) |
+| `CA_VOLUMES_DIR` | host agent | `/var/lib/cloud-agent/volumes` (data of databases and app volumes) |
+| `CA_BACKUP_DIR` | host agent | `/var/lib/cloud-agent/backups` (put it on another disk if you can) |
 | `CA_STOP_GRACE_SECS` | host agent | `20` (time a durable VM gets to shut down cleanly) |
 | `CA_GUEST_AGENT_BIN` | host agent | set by the dev script when the musl build exists |
 | `CA_HOSTAGENT_LISTEN` | host agent | `127.0.0.1:7070` |
@@ -224,6 +226,9 @@ Manual checks per phase (real Firecracker, needs sudo) are in `phase_Tests/`.
 | `CA_BUILD_TIMEOUT_SECS` | api | `900` |
 | `CA_SERVICES_MODE` | api | `vm` (a database VM per project); `shared` (Phase 1 shared Postgres) |
 | `CA_SERVICE_TIMEOUT_SECS` | api | `120` (a database VM must be ready within this) |
+| `CA_BACKUP_INTERVAL_SECS` | api | `0` (only by hand); e.g. `86400` backs up every volume once a day |
+| `CA_MAX_APP_MEM_MIB`, `CA_MAX_APP_VCPUS` | api | `4096`, `4` (the most `ca deploy --memory / --cpus` may ask for) |
+| `CA_BACKUP_KEEP_DAYS` | api | `7` (`0`: keep all; the newest backup of a live volume is always kept) |
 | `CA_SECRET_KEY` / `CA_SECRET_KEY_FILE` | api | unset / `~/.config/cloud-agent/secret.key` (created, mode 600) |
 | `CA_TEST_DATABASE_URL` | `cargo test -p api` | unset (control-plane tests print SKIPPED) |
 | `CA_HOSTAGENT_URL` | api, cli | `http://127.0.0.1:7070` |
@@ -241,6 +246,9 @@ The phase plan is in `Notes/Phase_Based_Plan.md`; each finished phase has manual
 - Phase 1 ✅ state in Postgres, background deploy jobs, crash recovery, reconcile.
 - Phase 1.5 ✅ runtime images, build VMs, health checks, workers, structured errors and exit codes.
 - Phase 2 (round 1) ✅ a database VM per project (PostgreSQL 18 + pgvector, Valkey 9), durable VMs,
-  volumes, links, encrypted secrets, repair. Round 2: MySQL, FerretDB, backups.
+  volumes, links, encrypted secrets, repair.
+- Phase 2 (round 2) ✅ MySQL 8.4, FerretDB 2 (MongoDB apps), backups and restore, app volumes, resizing,
+  memory and CPUs per app, out-of-memory messages.
+- Phase 2 (round 3), next: blob storage (S3-compatible), a private bucket per project.
 - Phases 3-8: real deploys (upload, zero downtime, domains), agent interface (OpenAPI, remote MCP),
-  isolation (jailer, vsock), platform (accounts, cron, storage), scale, business.
+  isolation (jailer, vsock), platform (accounts, cron), scale, business.

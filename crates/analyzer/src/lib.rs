@@ -391,7 +391,7 @@ fn analyze_prisma(dir: &Path, f: &mut Findings) {
                 "mongodb" => f.add(S::Mongo, evidence),
                 "sqlite" => f
                     .notes
-                    .push("prisma uses sqlite: needs a persistent volume (or migrate to Postgres)".into()),
+                    .push("prisma uses sqlite: keep its file on an app volume (`ca volume NAME add /data`), or migrate to Postgres".into()),
                 _ => {}
             }
         }

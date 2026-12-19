@@ -5,7 +5,7 @@ Updated after every phase. Each section lists what that phase added; together th
 what cloud-agent can do today. Full plan: Notes/Phase_Based_Plan.md. Manual checks for each
 phase: phase_Tests/.
 
-Last updated: Phase 2, round 1 (branch phase-2-databases)
+Last updated: Phase 2, round 2 (branch phase-2-round-2)
 
 
 ## In the code today (summary)
@@ -13,35 +13,52 @@ Last updated: Phase 2, round 1 (branch phase-2-databases)
 Languages and images
 - Node, TypeScript, Python and static sites.
 - Runtime images python312 (Python 3.12) and node22 (Node 22).
-- Database images postgres18 (PostgreSQL 18 + pgvector) and valkey9 (Valkey 9).
+- Database images postgres18 (PostgreSQL 18 + pgvector), valkey9 (Valkey 9), mysql84
+  (MySQL 8.4) and ferretdb2 (FerretDB 2, for MongoDB apps).
 
 Deploying
 - Analyze a repo: runtime, start command, port, build command, which services it needs.
-- Create a project, deploy it, stop it, delete it (keeping or deleting its databases' data).
+- Create a project, deploy it, stop it, delete it (keeping or deleting its data).
 - Build in a throwaway build VM (pip / npm install, npm run build); --build, --no-build.
 - Web apps (with a port) and workers (no port, --kind worker).
+- Memory and CPUs of an app: --memory 1024 --cpus 2 (default 512 MB, 1 CPU), kept for later
+  deploys.
 - Health check before "running"; the old version keeps serving until the new one is healthy.
 - Deployment history with statuses: queued, provisioning, building, booting, running,
   failed, stopped, cancelled.
 
 Logs and errors
 - Build, runtime and deploy logs, also for older deployments.
+- An app that runs out of memory is reported, with the --memory to try: as the reason a deploy
+  failed, or as a warning in `ca status`.
 - Error codes with hints; --format json; exit codes 0 live / 1 failed / 2 needs input.
 
 Databases
 - A database VM per project, started automatically when the app needs it:
-  PostgreSQL 18 + pgvector (DATABASE_URL, PG*) and Valkey 9 for Redis apps (REDIS_URL).
+  PostgreSQL 18 + pgvector (DATABASE_URL, PG*), Valkey 9 for Redis apps (REDIS_URL),
+  MySQL 8.4 (DATABASE_URL, MYSQL_*) and FerretDB 2 for MongoDB apps (MONGODB_URI).
 - The data is on a volume and survives redeploys, crashes and restarts; same IP every time.
 - Only the project's own app VMs can reach its database (one firewall link per port).
 - Passwords are random per project and stored encrypted; the API shows them masked.
-- `ca services` to list, add, inspect, read the console of, and remove databases.
+- `ca services` to list, add, inspect, read the console of, resize, and remove databases.
 - Reconcile creates a missing database VM again on its volume and IP.
 - Optional: the Phase 1 shared Postgres server (CA_SERVICES_MODE=shared).
+
+Backups
+- By hand: `ca backups NAME create`, for databases and app volumes; kept for 7 days.
+- Automatic daily backups are built but off by default (a premium feature later).
+- Restore with one command; the replaced data is backed up first, so it can be undone.
+- Backups outlive the project: deleted data can be brought back until they expire.
+
+App volumes
+- A disk for the app itself (`ca volume NAME add /data`), kept across deploys: uploads, SQLite.
+- If a new version is broken, the old one gets the disk back and runs again.
+- Volumes of apps and databases can grow (not shrink).
 
 Infrastructure
 - Firecracker microVMs, one per deployment.
 - One network per VM, NAT to the internet, VMs isolated from each other.
-- Host agent (root, :7070): VMs, builds, health probes, volumes.
+- Host agent (root, :7070): VMs, builds, health probes, volumes, backups.
 - Durable VMs (databases): spec saved, booted again after a crash (with backoff) and when the
   host agent starts, stopped cleanly on Ctrl-C.
 - Control plane (ca-api, :8080): state in Postgres, deploy job queue, crash recovery,
@@ -49,13 +66,13 @@ Infrastructure
 - Guest agent inside each VM: /health, /ready.
 
 Interfaces
-- CLI `ca`: analyze, create, deploy, deployments, status, logs, stop, services, delete,
-  projects.
-- MCP server (stdio), 12 tools, so Claude Code can deploy and manage databases.
+- CLI `ca`: analyze, create, deploy, deployments, status, logs, stop, services, volume,
+  backups, delete, projects.
+- MCP server (stdio), 16 tools, so Claude Code can deploy and manage databases and backups.
 - Optional shared API token.
 
-Not yet: MySQL, MongoDB (FerretDB), backups, uploads, domains/TLS, accounts, billing (see the
-end of this file).
+Not yet: blob storage (next: round 3), backups on another machine, source uploads, domains/TLS, accounts, billing (see the end
+of this file).
 
 
 ## Concepts and technologies used
@@ -80,6 +97,10 @@ Virtualization
   2 s, and boots an exited VM again with exponential backoff (2 s doubling to 2 min).
 - Graceful shutdown: Ctrl-Alt-Del through the Firecracker API lets the guest's systemd stop
   the database cleanly; it is killed only after a 20 s grace period.
+- Parked VMs: for an app with a volume, the old VM is shut down but its disk and IP are kept
+  until the new version is healthy, so it can be started again as it was.
+- Pausing a VM (Firecracker API): its CPUs stop for some milliseconds while its volume is copied,
+  so the copy shows one single moment.
 - Process groups and signals: each Firecracker runs in its own process group, so a terminal's
   Ctrl-C reaches only the host agent, which then stops every VM in order.
 
@@ -121,6 +142,8 @@ Deploy pipeline
   stays up without restarts (worker), or the timeout passes.
 - Blue-green style switch: the old deployment keeps serving until the new one is healthy,
   then the old one is retired.
+- Stop-then-start switch with rollback, only for apps with a volume: one disk can be attached to
+  one VM only, so the old VM hands it over, and gets it back if the new version fails.
 
 Rust and libraries
 - Rust workspace of crates (api, hostagent, firecracker, network, builder, analyzer,
@@ -141,15 +164,25 @@ Errors and interfaces
 - Bearer token auth (optional CA_API_TOKEN) on the control-plane API.
 
 Databases for apps
-- Database per tenant, in its own VM: each project's PostgreSQL / Valkey runs in a separate
-  microVM, so one project's load or bug cannot reach another's data.
-- Start scripts as the VM's app (ca-postgres, ca-valkey): first boot runs initdb on the
+- Database per tenant, in its own VM: each project's PostgreSQL, Valkey, MySQL or FerretDB runs in a
+  separate microVM, so one project's load or bug cannot reach another's data.
+- Start scripts as the VM's app (ca-postgres, ca-valkey, ca-mysql, ca-ferretdb): first boot runs initdb on the
   volume; every start creates the role/database if missing, sets the password, enables
   pgvector, then writes a readiness marker file (/run/ca-ready).
 - pgvector: a Postgres extension that stores embeddings (vectors) and finds the nearest ones
   (`<->`), used by AI apps; enabled in every app database.
 - Valkey: the BSD-licensed fork of Redis; append-only file (AOF) on the volume for
   durability, a password, and a memory limit with no eviction.
+- FerretDB: an open-source server that speaks MongoDB's protocol and translates it to Postgres with
+  the DocumentDB extension; used because MongoDB's licence forbids offering MongoDB as a service.
+- Crash-consistent backups: a copy of the whole disk at one moment, as after a power cut. Every
+  engine's own crash recovery (write-ahead / redo log) makes it usable, so one method works for all.
+- Sparse copies and reflinks (cp --sparse --reflink=auto): only used blocks are copied, and on
+  filesystems that can share blocks the copy is instant.
+- Filesystem check (e2fsck) on every copy: replays the journal and refuses a damaged backup.
+- Online address, offline disk: for a restore or resize the database VM is stopped, its disk changed,
+  and it is booted on the same IP; apps just reconnect. resize2fs grows the filesystem.
+- Retention: old backups are deleted after 7 days, but never the newest one of a live volume.
 - Encryption at rest for secrets: AES-256-GCM (ring) with a random nonce per value and the
   scope/name as associated data, so a ciphertext cannot be moved to another secret.
 - Readiness via marker file: the guest agent's /ready?check=file: (limited to /run/) plus a
@@ -159,7 +192,7 @@ Databases for apps
 
 Testing
 - Unit tests per crate plus control-plane tests against a fake host agent (simulates builds,
-  boots, health results, volumes, durable VMs, missing images and failures) and a scratch
+  boots, health results, volumes, backups, durable VMs, missing images and failures) and a scratch
   Postgres database.
 
 
@@ -341,13 +374,83 @@ Fixes
 
 
 ------------------------------------------------------------------
+Phase 2, round 2: MySQL, MongoDB apps, backups, app volumes, app size
+------------------------------------------------------------------
+
+New database engines
+- mysql84: MySQL 8.4 LTS from repo.mysql.com, VM <project>-mysql, 2 GiB volume; the app gets
+  DATABASE_URL=mysql://…, MYSQL_URL and MYSQL_HOST/PORT/USER/PASSWORD/DATABASE.
+- ferretdb2: FerretDB 2.7 with PostgreSQL 17 + DocumentDB in one VM, <project>-ferretdb, 1 GiB
+  volume; the app gets MONGODB_URI, MONGO_URL and MONGODB_DATABASE. Login is required.
+- If a project has both Postgres and MySQL, DATABASE_URL is Postgres; MySQL is in MYSQL_URL.
+
+Backups
+- A backup is a copy of the whole volume in /var/lib/cloud-agent/backups (CA_BACKUP_DIR), made
+  while the VM is paused (measured: 2 to 140 ms), then checked with e2fsck.
+- Automatic backups are off by default (CA_BACKUP_INTERVAL_SECS, default 0; 86400 = daily).
+- Kept CA_BACKUP_KEEP_DAYS (7, 0 = forever).
+- Restore stops the VM, saves the current data as a "pre-restore" backup, puts the copy in place
+  and boots the VM on the same IP. The app does not need a redeploy.
+- Backups are kept after `ca delete --delete-data` until they expire, or `ca backups … delete`.
+
+App volumes
+- One per project, named <project>-data (migration 0004, table app_volumes), 1 GiB by default,
+  mounted where the app wants it; system directories are refused.
+- On a deploy the build runs first, then the old VM is stopped, the new one boots with the disk;
+  if it is not healthy, it is removed and the old VM starts again.
+- If ca-api dies in between, the deploy is repeated on start, and reconcile starts a VM that was
+  left stopped.
+- Removing a volume keeps its data unless --delete-data; that needs the app stopped.
+
+Resizing
+- `ca services NAME resize KIND --size 4G`, `ca volume NAME resize --size 2G`: grow only.
+
+Memory and CPUs of an app
+- `ca deploy NAME --memory 1024 --cpus 2` for web apps and workers; saved on the project
+  (migration 0005), shown on each deployment as mem_mib and vcpus.
+- 128 to 4096 MB and 1 to 4 CPUs; the maximum is CA_MAX_APP_MEM_MIB / CA_MAX_APP_VCPUS.
+- Database VMs keep their fixed size; nothing grows by itself.
+
+Out of memory
+- The guest agent reports the kernel's count of processes killed for lack of memory; the host
+  agent also recognises Node's "JavaScript heap out of memory" in the console.
+- A deploy that fails this way has error_code out_of_memory. If it happens to a running app, the
+  next reconcile (30 s) puts a warning on the deployment.
+
+Host agent API
+- GET/POST /backups, DELETE /backups/{id}, POST /backups/{id}/restore, POST /volumes/{id}/resize,
+  POST /vms/{id}/stop and /start. One operation at a time per volume or VM; each runs to its end
+  even if the caller disconnects. The guest agent has a new /sync.
+
+Interfaces
+- `ca volume NAME [add MOUNT --size S | resize --size S | remove [--delete-data --confirm]]`
+- `ca backups NAME [create [KIND|volume] | restore ID --confirm | delete ID --confirm]`
+- REST: /projects/{name}/volume, …/volume/resize, …/services/{kind}/resize, …/backups,
+  …/backups/{id}, …/backups/{id}/restore.
+- MCP tools add_volume, list_backups, create_backup, restore_backup (16 tools).
+
+Examples
+- python-mysql, python-mongo, python-notes-volume (SQLite on the app volume), python-memory
+  (shows its VM's size, can use up its memory).
+
+Changes to earlier behaviour
+- MySQL and MongoDB apps used to deploy with the database "pending"; now they get a database VM,
+  so the images mysql84 / ferretdb2 must be built.
+- Right after a deploy, commands like `ca delete` wait until the old VM is removed instead of
+  failing with "a deploy is in progress".
+
+- 75 automated tests (25 control-plane).
+
+
+------------------------------------------------------------------
 Not built yet (next phases)
 ------------------------------------------------------------------
 
-- Phase 2, round 2: MySQL, FerretDB (MongoDB apps), backups and restore, app volumes,
-  resizing.
+- Phase 2, round 3 (next): blob storage for uploads (S3-compatible), a private bucket per project.
+- Graceful shutdown: let the old app finish its requests before its VM is stopped.
+- Backups on another machine or in object storage (today: same host as the data).
 - Phase 3: source upload, no-op redeploys, plan file, rollback, env vars, edge proxy,
   custom domains.
 - Phase 4: OpenAPI, remote MCP, A2A.   Phase 5: jailer, vsock, exec.
-- Phase 6: accounts, OAuth, cron jobs, storage, more languages, recipes.
+- Phase 6: accounts, OAuth, cron jobs, more languages, recipes.
 - Phase 7: sleep, multiple hosts, regions, CDN.   Phase 8: billing, plans, abuse controls.

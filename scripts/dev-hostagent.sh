@@ -8,8 +8,10 @@
 # Runtime images are built separately, once:
 #   sudo images/build-runtime.sh python312 && sudo images/build-runtime.sh node22
 #   sudo images/build-runtime.sh postgres18 && sudo images/build-runtime.sh valkey9   (databases)
+#   sudo images/build-runtime.sh mysql84 && sudo images/build-runtime.sh ferretdb2    (databases)
 # Database VMs keep their data on volumes in /var/lib/cloud-agent/volumes (CA_VOLUMES_DIR) and
 # are booted again when the host agent starts (saved specs in /var/lib/cloud-agent/specs).
+# Backups of the volumes go to /var/lib/cloud-agent/backups (CA_BACKUP_DIR).
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -44,5 +46,5 @@ echo "images:      $CA_IMAGES_DIR ($(ls "$CA_IMAGES_DIR" 2>/dev/null | grep '\.e
 echo "artifacts:   $CA_ARTIFACTS_DIR"
 echo "guest agent: ${CA_GUEST_AGENT_BIN:-<not built, skipped: workers cannot pass their health check>}"
 
-exec sudo --preserve-env=CA_FIRECRACKER_BIN,CA_KERNEL,CA_BASE_ROOTFS,CA_WORK_DIR,CA_IMAGES_DIR,CA_ARTIFACTS_DIR,CA_GUEST_AGENT_BIN,CA_HOSTAGENT_LISTEN,CA_GUEST_NAMESERVER,RUST_LOG \
+exec sudo --preserve-env=CA_FIRECRACKER_BIN,CA_KERNEL,CA_BASE_ROOTFS,CA_WORK_DIR,CA_IMAGES_DIR,CA_ARTIFACTS_DIR,CA_VOLUMES_DIR,CA_BACKUP_DIR,CA_STOP_GRACE_SECS,CA_GUEST_AGENT_BIN,CA_HOSTAGENT_LISTEN,CA_GUEST_NAMESERVER,RUST_LOG \
   "$ROOT/target/debug/ca-hostagent"

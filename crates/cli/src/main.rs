@@ -72,6 +72,12 @@ enum Cmd {
         no_build: bool,
         #[arg(long)]
         port: Option<u16>,
+        /// Memory of the app's VM, e.g. 1024 (MB) or 2G. Kept for later deploys (default 512).
+        #[arg(long, value_parser = parse_size)]
+        memory: Option<u32>,
+        /// CPUs of the app's VM. Kept for later deploys (default 1).
+        #[arg(long)]
+        cpus: Option<u8>,
         /// Return as soon as the deploy is queued.
         #[arg(long)]
         no_wait: bool,
@@ -103,11 +109,25 @@ enum Cmd {
         #[command(subcommand)]
         action: Option<ServiceCmd>,
     },
-    /// Delete a project: its app VM and its database VMs. The databases' data (volumes) and
+    /// The app's own persistent disk: show it, or add/resize/remove it.
+    Volume {
+        name: String,
+        #[command(subcommand)]
+        action: Option<VolumeCmd>,
+    },
+    /// Backups of a project's databases and volume: list them, or create/restore/delete one.
+    /// Also works after the project was deleted.
+    Backups {
+        name: String,
+        #[command(subcommand)]
+        action: Option<BackupCmd>,
+    },
+    /// Delete a project: its app VM and its database VMs. The data (volumes) and the database
     /// passwords are kept, unless --delete-data.
     Delete {
         name: String,
-        /// Also delete the databases' volumes and passwords. Cannot be undone.
+        /// Also delete the databases' and the app's volumes, and the passwords. Backups are
+        /// kept until they expire (see `ca backups`).
         #[arg(long, requires = "confirm")]
         delete_data: bool,
         /// Required with --delete-data.
@@ -121,8 +141,66 @@ enum Cmd {
 }
 
 #[derive(Subcommand)]
+enum VolumeCmd {
+    /// Add a disk that is kept across deploys. The next deploy mounts it.
+    Add {
+        /// Where the app sees it, e.g. /data.
+        mount: String,
+        /// e.g. 512M, 2G.
+        #[arg(long, default_value = "1G", value_parser = parse_size)]
+        size: u32,
+    },
+    /// Grow it (it can't shrink). A running app is restarted.
+    Resize {
+        #[arg(long, value_parser = parse_size)]
+        size: u32,
+    },
+    /// Take it away from the next deploy. The data is kept unless --delete-data.
+    Remove {
+        /// Also delete the data. The app must be stopped.
+        #[arg(long, requires = "confirm")]
+        delete_data: bool,
+        /// Required with --delete-data.
+        #[arg(long)]
+        confirm: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum BackupCmd {
+    /// Back up now: everything, or one of postgres, redis, mysql, mongo, volume.
+    Create { source: Option<String> },
+    /// Replace the data with a backup's. What is there now is backed up first. The database (or
+    /// the app, for its volume) restarts.
+    Restore {
+        id: String,
+        /// Required: the current data is replaced.
+        #[arg(long, required = true)]
+        confirm: bool,
+    },
+    Delete {
+        id: String,
+        #[arg(long, required = true)]
+        confirm: bool,
+    },
+}
+
+/// `512M`, `2G`, or a plain number of MiB -> MiB.
+fn parse_size(s: &str) -> Result<u32, String> {
+    let upper = s.trim().to_ascii_uppercase();
+    let upper = upper.trim_end_matches('B').trim_end_matches('I');
+    let (digits, unit) = match upper.strip_suffix('G') {
+        Some(d) => (d, 1024),
+        None => (upper.strip_suffix('M').unwrap_or(upper), 1),
+    };
+    let n: u32 = digits.parse().map_err(|_| format!("{s:?} is not a size; use e.g. 512M or 2G"))?;
+    n.checked_mul(unit).filter(|n| *n > 0).ok_or_else(|| format!("{s:?} is out of range"))
+}
+
+#[derive(Subcommand)]
 enum ServiceCmd {
-    /// Add a database VM even if the analyzer did not detect one (postgres, redis/valkey).
+    /// Add a database VM even if the analyzer did not detect one: postgres, redis (Valkey),
+    /// mysql or mongo (FerretDB).
     /// Waits until it is ready; the next deploy gets its env vars.
     Add { kind: String },
     /// One service: VM, address, state, env var names, connection URL (password masked).
@@ -132,6 +210,13 @@ enum ServiceCmd {
         kind: String,
         #[arg(long)]
         lines: Option<u32>,
+    },
+    /// Grow the database's volume (it can't shrink). The database restarts.
+    Resize {
+        kind: String,
+        /// The new size, e.g. 4G.
+        #[arg(long, value_parser = parse_size)]
+        size: u32,
     },
     /// Stop and remove the database VM. Its data and password are kept unless --delete-data.
     Remove {
@@ -175,6 +260,8 @@ enum Output {
     /// Log lines: printed one per line in text mode, as the whole object in JSON mode.
     Lines(Value),
     Message(String, Value),
+    /// A table in text mode.
+    Backups(Value),
 }
 
 #[tokio::main]
@@ -214,8 +301,8 @@ async fn run(cli: &Cli) -> Result<Output, Failure> {
             let body = json!({ "name": name, "path": path.to_string_lossy() });
             Ok(Output::Json(call(cli, &http, reqwest::Method::POST, "/projects", Some(body)).await?))
         }
-        Cmd::Deploy { name, kind, start, build, no_build, port, no_wait } => {
-            let mut body = json!({ "start_command": start, "port": port });
+        Cmd::Deploy { name, kind, start, build, no_build, port, memory, cpus, no_wait } => {
+            let mut body = json!({ "start_command": start, "port": port, "mem_mib": memory, "vcpus": cpus });
             if let Some(k) = kind {
                 body["kind"] = json!(match k {
                     Kind::Web => "web",
@@ -243,6 +330,7 @@ async fn run(cli: &Cli) -> Result<Output, Failure> {
                 println!("{}", serde_json::to_string_pretty(&done).unwrap_or_default());
                 let hint = match code.as_str() {
                     error_code::BUILD_FAILED => format!("see the build output: ca logs {name} --kind build"),
+                    error_code::OUT_OF_MEMORY => format!("`error` above says how much memory to try; its console: ca logs {name} --deployment {id}"),
                     error_code::IMAGE_MISSING => "an operator must install the runtime image on the host".into(),
                     error_code::SERVICE_FAILED => format!("see the database console: ca services {name} logs <kind>"),
                     _ => format!("see the console: ca logs {name} --deployment {id}"),
@@ -302,6 +390,10 @@ async fn run(cli: &Cli) -> Result<Output, Failure> {
                     }
                     Ok(Output::Lines(call(cli, &http, reqwest::Method::GET, &path, None).await?))
                 }
+                Some(ServiceCmd::Resize { kind, size }) => {
+                    let body = json!({ "size_mib": size });
+                    Ok(Output::Json(call(cli, &http, reqwest::Method::POST, &format!("{base}/{kind}/resize"), Some(body)).await?))
+                }
                 Some(ServiceCmd::Remove { kind, delete_data, .. }) => {
                     let path = format!("{base}/{kind}?delete_data={delete_data}");
                     call(cli, &http, reqwest::Method::DELETE, &path, None).await?;
@@ -313,10 +405,61 @@ async fn run(cli: &Cli) -> Result<Output, Failure> {
                 }
             }
         }
+        Cmd::Volume { name, action } => {
+            let base = format!("/projects/{name}/volume");
+            match action {
+                None => Ok(Output::Json(call(cli, &http, reqwest::Method::GET, &base, None).await?)),
+                Some(VolumeCmd::Add { mount, size }) => {
+                    let body = json!({ "mount": mount, "size_mib": size });
+                    let v = call(cli, &http, reqwest::Method::PUT, &base, Some(body)).await?;
+                    if cli.format == Format::Text {
+                        eprintln!("the next deploy mounts it: ca deploy {name}");
+                    }
+                    Ok(Output::Json(v))
+                }
+                Some(VolumeCmd::Resize { size }) => {
+                    let body = json!({ "size_mib": size });
+                    Ok(Output::Json(call(cli, &http, reqwest::Method::POST, &format!("{base}/resize"), Some(body)).await?))
+                }
+                Some(VolumeCmd::Remove { delete_data, .. }) => {
+                    call(cli, &http, reqwest::Method::DELETE, &format!("{base}?delete_data={delete_data}"), None).await?;
+                    let what = if *delete_data { "removed, data deleted" } else { "removed from the next deploy, data kept" };
+                    Ok(Output::Message(
+                        format!("volume of {name}: {what}"),
+                        json!({ "removed": "volume", "project": name, "data_deleted": delete_data }),
+                    ))
+                }
+            }
+        }
+        Cmd::Backups { name, action } => {
+            let base = format!("/projects/{name}/backups");
+            match action {
+                None => Ok(Output::Backups(call(cli, &http, reqwest::Method::GET, &base, None).await?)),
+                Some(BackupCmd::Create { source }) => {
+                    let body = json!({ "source": source });
+                    Ok(Output::Backups(call(cli, &http, reqwest::Method::POST, &base, Some(body)).await?))
+                }
+                Some(BackupCmd::Restore { id, .. }) => {
+                    let r = call(cli, &http, reqwest::Method::POST, &format!("{base}/{id}/restore"), None).await?;
+                    let mut msg = format!("restored {id}");
+                    if let Some(vm) = r["restarted_vm"].as_str() {
+                        msg.push_str(&format!("; restarted {vm}"));
+                    }
+                    if let Some(prev) = r["previous"]["id"].as_str() {
+                        msg.push_str(&format!("\nthe data it replaced is in backup {prev}"));
+                    }
+                    Ok(Output::Message(msg, r))
+                }
+                Some(BackupCmd::Delete { id, .. }) => {
+                    call(cli, &http, reqwest::Method::DELETE, &format!("{base}/{id}"), None).await?;
+                    Ok(Output::Message(format!("deleted backup {id}"), json!({ "deleted": id })))
+                }
+            }
+        }
         Cmd::Delete { name, delete_data, .. } => {
             let path = format!("/projects/{name}?delete_data={delete_data}");
             call(cli, &http, reqwest::Method::DELETE, &path, None).await?;
-            let what = if *delete_data { "database data deleted" } else { "database data kept" };
+            let what = if *delete_data { "data deleted; backups are kept until they expire" } else { "data kept" };
             Ok(Output::Message(format!("deleted {name} ({what})"), json!({ "deleted": name, "data_deleted": delete_data })))
         }
         Cmd::Projects => Ok(Output::Json(call(cli, &http, reqwest::Method::GET, "/projects", None).await?)),
@@ -394,9 +537,38 @@ async fn wait_for_deployment(cli: &Cli, http: &reqwest::Client, name: &str, id: 
     ))
 }
 
+fn print_backups(v: &Value) {
+    let rows = v.as_array().cloned().unwrap_or_default();
+    if rows.is_empty() {
+        println!("no backups");
+        return;
+    }
+    println!("{:<46} {:<9} {:<12} {:>9} {:>10} {:>8}", "ID", "SOURCE", "REASON", "AGE", "STORED", "PAUSED");
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    for b in &rows {
+        let age = now.saturating_sub(b["created_at_unix"].as_u64().unwrap_or(now));
+        let age = match age {
+            0..=119 => format!("{age}s"),
+            120..=7199 => format!("{}m", age / 60),
+            7200..=172_799 => format!("{}h", age / 3600),
+            _ => format!("{}d", age / 86_400),
+        };
+        println!(
+            "{:<46} {:<9} {:<12} {:>9} {:>6} MiB {:>5} ms",
+            b["id"].as_str().unwrap_or_default(),
+            b["source"].as_str().unwrap_or_default(),
+            b["reason"].as_str().unwrap_or_default(),
+            age,
+            b["stored_bytes"].as_u64().unwrap_or(0).div_ceil(1024 * 1024),
+            b["paused_ms"].as_u64().unwrap_or(0),
+        );
+    }
+}
+
 fn print_output(format: Format, out: Output) {
     match (format, out) {
-        (Format::Json, Output::Json(v) | Output::Lines(v) | Output::Message(_, v)) => println!("{v}"),
+        (Format::Json, Output::Json(v) | Output::Lines(v) | Output::Message(_, v) | Output::Backups(v)) => println!("{v}"),
+        (Format::Text, Output::Backups(v)) => print_backups(&v),
         (Format::Text, Output::Json(v)) => {
             if !v.is_null() {
                 println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
@@ -408,5 +580,37 @@ fn print_output(format: Format, out: Output) {
             }
         }
         (Format::Text, Output::Message(m, _)) => println!("{m}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sizes() {
+        assert_eq!(parse_size("2G"), Ok(2048));
+        assert_eq!(parse_size("512m"), Ok(512));
+        assert_eq!(parse_size("1GiB"), Ok(1024));
+        assert_eq!(parse_size("300"), Ok(300));
+        for bad in ["", "0", "big", "1T", "9999999G", "-1G"] {
+            assert!(parse_size(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn deploy_takes_a_size() {
+        let cli = Cli::try_parse_from(["ca", "deploy", "web", "--memory", "1G", "--cpus", "2"]).unwrap();
+        assert!(matches!(cli.cmd, Cmd::Deploy { memory: Some(1024), cpus: Some(2), .. }));
+    }
+
+    #[test]
+    fn replacing_or_deleting_data_needs_confirm() {
+        let parse = |args: &[&str]| Cli::try_parse_from([&["ca"], args].concat()).is_ok();
+        assert!(!parse(&["backups", "shop", "restore", "shop-postgres-1"]));
+        assert!(parse(&["backups", "shop", "restore", "shop-postgres-1", "--confirm"]));
+        assert!(!parse(&["volume", "shop", "remove", "--delete-data"]));
+        assert!(parse(&["volume", "shop", "remove"]));
+        assert!(parse(&["volume", "shop", "add", "/data", "--size", "2G"]));
     }
 }

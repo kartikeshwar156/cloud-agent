@@ -5,7 +5,8 @@
 //! A VM mounts a volume by UUID. Volumes are never deleted with a VM, only by
 //! `DELETE /volumes/{id}`.
 
-use std::path::PathBuf;
+use std::ffi::OsStr;
+use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{bail, Context, Result};
@@ -43,12 +44,7 @@ impl Volumes {
     }
 
     pub async fn get(&self, id: &str) -> Result<Option<VolumeInfo>> {
-        let text = match tokio::fs::read_to_string(self.meta_path(id)).await {
-            Ok(t) => t,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(e.into()),
-        };
-        let meta: Meta = serde_json::from_str(&text).with_context(|| format!("reading volume {id}"))?;
+        let Some(meta) = self.meta(id).await? else { return Ok(None) };
         if !self.path(id).is_file() {
             bail!("volume {id}: {} is missing (its data is gone)", self.path(id).display());
         }
@@ -92,7 +88,7 @@ impl Volumes {
             bail!("mkfs.ext4 failed: {}", String::from_utf8_lossy(&out.stderr).trim());
         }
         let meta = Meta { id: id.to_string(), size_mib, uuid, created_at_unix: unix_now() };
-        tokio::fs::write(self.meta_path(id), serde_json::to_vec_pretty(&meta)?).await?;
+        self.write_meta(&meta).await?;
         tracing::info!(volume = id, size_mib, "volume created");
         Ok((self.info(meta), true))
     }
@@ -114,6 +110,68 @@ impl Volumes {
         Ok(out)
     }
 
+    /// Grows the disk and its filesystem. The volume must not be in use.
+    pub async fn resize(&self, id: &str, size_mib: u32) -> Result<VolumeInfo> {
+        let mut meta = self.meta(id).await?.with_context(|| format!("volume {id} not found"))?;
+        if size_mib < meta.size_mib || size_mib > MAX_MIB {
+            bail!("volume {id} is {} MiB and can only grow (to at most {MAX_MIB} MiB)", meta.size_mib);
+        }
+        let path = self.path(id);
+        let file = tokio::fs::OpenOptions::new().write(true).open(&path).await?;
+        // Never cuts a disk that is already longer (e.g. a resize that stopped half-way).
+        let len = u64::from(size_mib) * 1024 * 1024;
+        if file.metadata().await?.len() < len {
+            file.set_len(len).await?;
+        }
+        drop(file);
+        check_fs(&path).await?;
+        run("resize2fs", &[path.as_os_str()]).await?;
+        meta.size_mib = size_mib;
+        self.write_meta(&meta).await?;
+        tracing::info!(volume = id, size_mib, "volume resized");
+        Ok(self.info(meta))
+    }
+
+    /// Replaces the volume's disk with a copy of `from` (or makes the volume, if it is gone).
+    /// The volume must not be in use. It keeps its size if that is larger than the copy's.
+    pub async fn replace(&self, id: &str, from: &Path, size_mib: u32, uuid: &str) -> Result<VolumeInfo> {
+        tokio::fs::create_dir_all(&self.dir).await?;
+        let old = self.meta(id).await?;
+        let tmp = self.dir.join(format!("{id}.ext4.restoring"));
+        if let Err(e) = copy_disk(from, &tmp).await {
+            let _ = tokio::fs::remove_file(&tmp).await;
+            return Err(e);
+        }
+        // The same filesystem, so the same UUID as the copy had.
+        let meta = Meta {
+            id: id.to_string(),
+            size_mib,
+            uuid: uuid.to_string(),
+            created_at_unix: old.as_ref().map_or_else(unix_now, |m| m.created_at_unix),
+        };
+        tokio::fs::rename(&tmp, self.path(id)).await?;
+        self.write_meta(&meta).await?;
+        match old {
+            Some(m) if m.size_mib > size_mib => self.resize(id, m.size_mib).await,
+            _ => Ok(self.info(meta)),
+        }
+    }
+
+    async fn meta(&self, id: &str) -> Result<Option<Meta>> {
+        match tokio::fs::read(self.meta_path(id)).await {
+            Ok(b) => Ok(Some(serde_json::from_slice(&b).with_context(|| format!("reading volume {id}"))?)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    async fn write_meta(&self, meta: &Meta) -> Result<()> {
+        let tmp = self.dir.join(format!("{}.json.tmp", meta.id));
+        tokio::fs::write(&tmp, serde_json::to_vec_pretty(meta)?).await?;
+        tokio::fs::rename(&tmp, self.meta_path(&meta.id)).await?;
+        Ok(())
+    }
+
     /// Deletes the disk and its metadata. False: there was no such volume.
     pub async fn delete(&self, id: &str) -> Result<bool> {
         let existed = tokio::fs::remove_file(self.meta_path(id)).await.is_ok();
@@ -123,6 +181,31 @@ impl Volumes {
         }
         Ok(existed || disk)
     }
+}
+
+/// Copies a disk file, keeping its holes; instant on filesystems that can share blocks.
+pub async fn copy_disk(from: &Path, to: &Path) -> Result<()> {
+    run("cp", &["--reflink=auto".as_ref(), "--sparse=always".as_ref(), from.as_os_str(), to.as_os_str()]).await?;
+    tokio::fs::File::open(to).await?.sync_all().await?;
+    Ok(())
+}
+
+/// Replays the journal and repairs what a power cut can leave. Err: the filesystem is broken.
+pub async fn check_fs(path: &Path) -> Result<()> {
+    let out = Command::new("e2fsck").args(["-f", "-y"]).arg(path).output().await.context("running e2fsck")?;
+    // 0: clean, 1: errors corrected.
+    if !matches!(out.status.code(), Some(0 | 1)) {
+        bail!("e2fsck {}: {}", path.display(), String::from_utf8_lossy(&out.stdout).trim());
+    }
+    Ok(())
+}
+
+async fn run(cmd: &str, args: &[&OsStr]) -> Result<()> {
+    let out = Command::new(cmd).args(args).output().await.with_context(|| format!("running {cmd}"))?;
+    if !out.status.success() {
+        bail!("{cmd} failed: {}", String::from_utf8_lossy(&out.stderr).trim());
+    }
+    Ok(())
 }
 
 async fn new_uuid() -> Result<String> {

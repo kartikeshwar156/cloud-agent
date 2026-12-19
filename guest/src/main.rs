@@ -2,10 +2,13 @@
 //! network):
 //!
 //!   GET /health                 uptime, memory, load, whether `ca-app` is active and how often
-//!                               systemd restarted it
+//!                               systemd restarted it, how many processes the kernel killed
+//!                               because the VM ran out of memory
 //!   GET /ready?check=tcp:PORT   200 if something accepts connections on 127.0.0.1:PORT, else 503
 //!   GET /ready?check=file:PATH  200 if PATH (under /run/) exists, else 503; a database VM's
 //!                               start script creates /run/ca-ready once it accepts clients
+//!   GET /sync                   writes cached file data to the disks; the host agent asks for
+//!                               this just before it copies a volume for a backup
 //!
 //! The host agent's readiness probe connects to the app from the host; when that fails it asks
 //! `/ready` here, to tell "not started yet" from "listening on 127.0.0.1 only".
@@ -47,6 +50,10 @@ fn handle(mut stream: TcpStream) {
     let (status, body) = match route {
         "/health" => ("200 OK", health()),
         "/ready" => ready(query),
+        "/sync" => {
+            let ok = Command::new("sync").status().map(|s| s.success()).unwrap_or(false);
+            (if ok { "200 OK" } else { "500 Internal Server Error" }, format!("{{\"ok\":{ok}}}"))
+        }
         _ => ("404 Not Found", "{\"error\":\"not found\"}".to_string()),
     };
     let _ = write!(
@@ -78,9 +85,18 @@ fn health() -> String {
         .ok()
         .and_then(|o| String::from_utf8_lossy(&o.stdout).trim().parse::<u32>().ok())
         .map_or("null".to_string(), |n| n.to_string());
+    let oom_kills = std::fs::read_to_string("/proc/vmstat")
+        .ok()
+        .and_then(|s| oom_kills(&s))
+        .map_or("null".to_string(), |n| n.to_string());
     format!(
-        "{{\"ok\":true,\"uptime_seconds\":{uptime},\"load_1m\":{load},\"mem_available_kb\":{mem_available_kb},\"app_active\":{app_active},\"app_restarts\":{app_restarts}}}"
+        "{{\"ok\":true,\"uptime_seconds\":{uptime},\"load_1m\":{load},\"mem_available_kb\":{mem_available_kb},\"app_active\":{app_active},\"app_restarts\":{app_restarts},\"oom_kills\":{oom_kills}}}"
     )
+}
+
+/// The kernel's count since boot, from `/proc/vmstat`.
+fn oom_kills(vmstat: &str) -> Option<u64> {
+    vmstat.lines().find_map(|l| l.strip_prefix("oom_kill ")).and_then(|n| n.trim().parse().ok())
 }
 
 /// `check=tcp:PORT`: can we connect to the app from inside the VM?
@@ -145,6 +161,12 @@ mod tests {
         assert_eq!(parse_tcp_check("check=tcp:0"), None);
         assert_eq!(parse_tcp_check("check=pg"), None);
         assert_eq!(parse_tcp_check(""), None);
+    }
+
+    #[test]
+    fn oom_kills_are_read_from_vmstat() {
+        assert_eq!(oom_kills("pgfault 7\noom_kill 2\noom_kill_x 9\n"), Some(2));
+        assert_eq!(oom_kills("pgfault 7\n"), None);
     }
 
     #[test]

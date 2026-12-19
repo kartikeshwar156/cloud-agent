@@ -10,14 +10,20 @@
 //! The previous deployment keeps serving until the new one is healthy, so a deploy that fails
 //! (build error, app crash, wrong port) leaves the app as it was. Switching is still not
 //! seamless for clients: the new VM has a new IP until the edge proxy (Phase 3) routes the URL.
+//!
+//! A project with an app volume ([`crate::appvolume`]) is down for a moment on each deploy: a
+//! disk can be attached to one VM only. Its previous VM is stopped after the build, just before
+//! the new one boots, but kept, and started again if the new one fails.
 
+use std::collections::btree_map::Entry;
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use proto::{
     error_code, BuildRequest, BuildSummary, CreateVmRequest, Deployment, DeploymentStatus as S, LogKind,
-    ReadyResponse, WorkloadKind,
+    ReadyResponse, VolumeMount, VolumeRequest, WorkloadKind,
 };
 use crate::error::Coded;
 use crate::{db, dbvm, hostagent, AppState};
@@ -26,6 +32,9 @@ use crate::{db, dbvm, hostagent, AppState};
 const FAILED_CONSOLE_LINES: usize = 50;
 /// Of those, the last few are put in the deployment's `error`.
 const ERROR_TAIL_LINES: usize = 15;
+/// An app VM's size if the user never chose one.
+const DEFAULT_MEM_MIB: u32 = 512;
+const DEFAULT_VCPUS: u8 = 1;
 const PROBE_INTERVAL: Duration = Duration::from_millis(500);
 
 /// Runs the deployment and records a failure on it (status `failed`, the error and its code)
@@ -36,12 +45,49 @@ pub async fn execute(st: &AppState, deployment_id: &str) -> Result<()> {
         Err(e) => {
             let msg = format!("{e:#}");
             let code = Coded::find(&e).map_or(error_code::DEPLOY_FAILED, |c| c.code);
+            // First, so that once this one shows as failed, the app is being served again.
+            start_previous_again(st, deployment_id).await;
             if db::fail_deployment(&st.db, deployment_id, &S::IN_PROGRESS, &msg, code).await? {
                 db::event(&st.db, deployment_id, format!("failed ({code})")).await;
             }
             Err(e)
         }
     }
+}
+
+/// If this deploy stopped the project's current VM to take over its volume, that VM runs again.
+async fn start_previous_again(st: &AppState, failed: &str) {
+    let restore = async {
+        let Some(row) = db::get_deployment(&st.db, failed).await? else { return Ok(()) };
+        let current = db::get_project(&st.db, &row.project).await?.and_then(|p| p.deployment);
+        let Some((current, vm)) = current.and_then(|d| d.vm.clone().map(|vm| (d, vm))) else { return Ok(()) };
+        let agent = agent_url_for(st, current.host.as_deref()).await;
+        if hostagent::get_vm(&st.http, &agent, &vm.id).await?.is_some_and(|v| v.state == "stopped") {
+            hostagent::start_vm(&st.http, &agent, &vm.id).await?;
+            db::event(&st.db, failed, format!("started the previous deployment {} again", current.id)).await;
+        }
+        anyhow::Ok(())
+    };
+    if let Err(e) = restore.await {
+        // Reconcile tries again.
+        tracing::error!(deployment = failed, error = %format!("{e:#}"), "could not start the previous deployment again");
+        db::event(&st.db, failed, format!("could not start the previous deployment again: {e:#}")).await;
+    }
+}
+
+/// Frees the project's app volume for the new VM: the current deployment's VM is stopped but
+/// kept, until the new one is healthy. Any other VM that still has it is a leftover.
+async fn release_volume(st: &AppState, agent: &str, id: &str, volume: &db::AppVolumeRow) -> Result<()> {
+    let info = hostagent::get_volume(&st.http, agent, &volume.volume).await?;
+    let Some(holder) = info.and_then(|v| v.attached_to) else { return Ok(()) };
+    let current = db::get_project(&st.db, &volume.project).await?.and_then(|p| p.deployment);
+    if current.and_then(|d| d.vm).is_some_and(|vm| vm.id == holder) {
+        db::event(&st.db, id, format!("stopping the current deployment to hand over volume {} (kept until this one is healthy)", volume.volume)).await;
+        hostagent::stop_vm(&st.http, agent, &holder).await?;
+    } else {
+        hostagent::delete_vm(&st.http, agent, &holder).await?;
+    }
+    Ok(())
 }
 
 async fn run(st: &AppState, id: &str) -> Result<()> {
@@ -79,7 +125,7 @@ async fn run(st: &AppState, id: &str) -> Result<()> {
     };
     let image = manifest.image.clone();
 
-    // The app runs where its database VMs are: the link between them is a local firewall rule.
+    // The app runs where its database VMs and its volume are.
     let db_host = dbvm::host_of(st, &name).await?;
     let host = {
         let scheduler = st.scheduler.lock().await;
@@ -94,7 +140,7 @@ async fn run(st: &AppState, id: &str) -> Result<()> {
 
     // Each database VM is created once and then reused; the deploy waits until it is ready.
     let detected: Vec<proto::ServiceKind> = manifest.services.iter().map(|s| s.kind).collect();
-    let mut env = std::collections::BTreeMap::new();
+    let mut env = BTreeMap::new();
     let mut statuses = Vec::new();
     let mut links = Vec::new();
     for kind in dbvm::wanted_kinds(st, &name, &detected).await? {
@@ -107,7 +153,14 @@ async fn run(st: &AppState, id: &str) -> Result<()> {
                 return Err(e);
             }
         };
-        env.extend(provisioned.env);
+        for (key, value) in provisioned.env {
+            // Two SQL databases both want DATABASE_URL: the first (Postgres) keeps it.
+            if let Entry::Vacant(e) = env.entry(key.clone()) {
+                e.insert(value);
+            } else {
+                db::event(&st.db, id, format!("{key} is already set by another database; {} apps use MYSQL_URL", db::kind_str(kind))).await;
+            }
+        }
         links.extend(provisioned.link);
         statuses.push(provisioned.status);
     }
@@ -143,11 +196,30 @@ async fn run(st: &AppState, id: &str) -> Result<()> {
     // ---- booting
     // A crash may have left a VM with this id behind; booting must be repeatable.
     hostagent::delete_vm(&st.http, agent, id).await?;
+    let app_volume = db::get_app_volume(&st.db, &name).await?;
+    if let Some(v) = &app_volume {
+        // Normally it exists; this covers one that was deleted behind the control plane's back.
+        let req = VolumeRequest { id: v.volume.clone(), size_mib: v.size_mib as u32 };
+        hostagent::create_volume(&st.http, agent, &req).await?;
+        if let Err(e) = release_volume(st, agent, id, v).await {
+            if artifact.is_some() {
+                let _ = hostagent::delete_build(&st.http, agent, id).await;
+            }
+            return Err(with_default_code(e, error_code::BOOT_FAILED));
+        }
+    }
+    let volumes: Vec<VolumeMount> =
+        app_volume.iter().map(|v| VolumeMount { volume: v.volume.clone(), mount: v.mount.clone() }).collect();
+    // This request's size, else the one saved by an earlier deploy.
+    let (saved_mem, saved_vcpus) = db::app_size(&st.db, &name).await?;
+    let mem_mib = req.mem_mib.or(saved_mem).unwrap_or(DEFAULT_MEM_MIB).min(st.cfg.max_app_mem_mib);
+    let vcpus = req.vcpus.or(saved_vcpus).unwrap_or(DEFAULT_VCPUS).min(st.cfg.max_app_vcpus);
+    db::set_deployment_size(&st.db, id, mem_mib, vcpus).await?;
     let vm_req = CreateVmRequest {
         id: id.to_string(),
         kind,
-        vcpus: req.vcpus.unwrap_or(1),
-        mem_mib: req.mem_mib.unwrap_or(512),
+        vcpus,
+        mem_mib,
         image: if artifact.is_some() { None } else { image },
         artifact: artifact.clone(),
         app_dir: Some(project.path.clone()),
@@ -155,7 +227,7 @@ async fn run(st: &AppState, id: &str) -> Result<()> {
         port,
         env,
         durable: false,
-        volumes: vec![],
+        volumes,
         links,
         index: None,
     };
@@ -181,16 +253,29 @@ async fn run(st: &AppState, id: &str) -> Result<()> {
 
     let started = Instant::now();
     if let Err(e) = wait_healthy(st, agent, id, kind, port).await {
+        // Ask before the VM is removed: was it memory?
+        let out_of_memory = hostagent::ready(&st.http, agent, id).await.is_ok_and(|r| r.out_of_memory);
+        let (e, code) = if out_of_memory {
+            let why = format!("{}; {e}", out_of_memory_message(&name, mem_mib, st.cfg.max_app_mem_mib));
+            (anyhow::anyhow!(why), error_code::OUT_OF_MEMORY)
+        } else {
+            (e, error_code::HEALTH_CHECK_FAILED)
+        };
         let console = hostagent::logs(&st.http, agent, id).await.map(|l| l.lines).unwrap_or_default();
         let tail = &console[console.len().saturating_sub(FAILED_CONSOLE_LINES)..];
         db::append_logs(&st.db, id, LogKind::Runtime, tail).await?;
+        if app_volume.is_some() {
+            // It is normally kept for its logs, but the previous version needs the volume back.
+            hostagent::delete_vm(&st.http, agent, id).await?;
+            st.scheduler.lock().await.record_stop(&host.name);
+        }
         let short = &tail[tail.len().saturating_sub(ERROR_TAIL_LINES)..];
         let msg = if short.is_empty() {
             e.to_string()
         } else {
             format!("{e}\nlast console lines (all in `ca logs {name} --deployment {id}`):\n{}", short.join("\n"))
         };
-        return Err(Coded::err(error_code::HEALTH_CHECK_FAILED, msg));
+        return Err(Coded::err(code, msg));
     }
     db::event(&st.db, id, format!("healthy after {:.1}s", started.elapsed().as_secs_f64())).await;
 
@@ -198,6 +283,7 @@ async fn run(st: &AppState, id: &str) -> Result<()> {
     if !db::transition_deployment(&st.db, id, &[S::Booting], S::Running).await? {
         // Something else settled it while we booted; don't leave a VM nobody tracks.
         hostagent::delete_vm(&st.http, agent, id).await?;
+        start_previous_again(st, id).await;
         return Ok(());
     }
     let previous = db::get_project(&st.db, &name).await?.and_then(|p| p.deployment);
@@ -212,6 +298,15 @@ async fn run(st: &AppState, id: &str) -> Result<()> {
         db::event(&st.db, id, "now serving").await;
     }
     Ok(())
+}
+
+/// What happened and what to do: the same text for a failed deploy and for a running app.
+pub fn out_of_memory_message(project: &str, mem_mib: u32, max_mib: u32) -> String {
+    if mem_mib >= max_mib {
+        return format!("the app ran out of memory ({mem_mib} MB, the most allowed); it must use less");
+    }
+    let more = (mem_mib * 2).min(max_mib);
+    format!("the app ran out of memory ({mem_mib} MB); give it more with `ca deploy {project} --memory {more}`")
 }
 
 /// Runs the build on the host; stores its output and summary on the deployment.

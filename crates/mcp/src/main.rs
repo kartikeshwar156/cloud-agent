@@ -60,7 +60,7 @@ async fn main() -> Result<()> {
                     "protocolVersion": params["protocolVersion"].as_str().unwrap_or(DEFAULT_PROTOCOL),
                     "capabilities": { "tools": {} },
                     "serverInfo": { "name": SERVER_NAME, "version": env!("CARGO_PKG_VERSION") },
-                    "instructions": "Deploy apps: call analyze_project, then create_project, then deploy. Dependencies are installed by a build step (build_command, detected from package.json / requirements.txt). A deploy is `running` only once the app answers on its port (workers: once the process stays up). On failure, read `error_code`: build_failed -> get_logs kind=build; health_check_failed -> get_logs kind=runtime; no_start_command -> pass start_command. Fix and redeploy; the previous deployment keeps serving until a new one is healthy."
+                    "instructions": "Deploy apps: call analyze_project, then create_project, then deploy. Dependencies are installed by a build step (build_command, detected from package.json / requirements.txt). A deploy is `running` only once the app answers on its port (workers: once the process stays up). On failure, read `error_code`: build_failed -> get_logs kind=build; health_check_failed -> get_logs kind=runtime; out_of_memory -> deploy again with more memory_mb; no_start_command -> pass start_command. Fix and redeploy; the previous deployment keeps serving until a new one is healthy. The app VM's disk is replaced on every deploy: files that must survive (uploads, SQLite) need add_volume. Before a risky change to data, call create_backup."
                 }),
             ),
             "ping" => rpc_result(id, json!({})),
@@ -114,7 +114,7 @@ fn tools() -> Value {
         },
         {
             "name": "deploy",
-            "description": "Provision the services the project needs, install its dependencies in a build VM, boot it in a fresh microVM and wait for its health check; then it replaces the previous deployment (which keeps serving if this one fails). Waits up to 10 minutes and returns the deployment: status `running`, or `failed` with `error` and `error_code` (build_failed, health_check_failed, boot_failed, image_missing, service_failed, no_start_command, ...).",
+            "description": "Provision the services the project needs, install its dependencies in a build VM, boot it in a fresh microVM and wait for its health check; then it replaces the previous deployment (which keeps serving if this one fails). Waits up to 10 minutes and returns the deployment: status `running`, or `failed` with `error` and `error_code` (build_failed, health_check_failed, out_of_memory, boot_failed, image_missing, service_failed, no_start_command, ...).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -122,12 +122,14 @@ fn tools() -> Value {
                     "kind": { "type": "string", "enum": ["web", "worker"], "description": "web (default): listens on a port. worker: background process, no port" },
                     "start_command": { "type": "string", "description": "override the detected start command" },
                     "build_command": { "type": "string", "description": "override the detected build command, e.g. \"npm ci && npm run build\"; \"\" skips the build" },
-                    "port": { "type": "integer", "description": "override the detected port (web only)" }
+                    "port": { "type": "integer", "description": "override the detected port (web only)" },
+                    "memory_mb": { "type": "integer", "description": "memory of the app's VM in MB (default 512, normally at most 4096). Kept for later deploys" },
+                    "cpus": { "type": "integer", "description": "CPUs of the app's VM (default 1, normally at most 4). Kept for later deploys" }
                 },
                 "required": ["name"]
             }
         },
-        { "name": "get_status", "description": "Project manifest and current deployment.", "inputSchema": name_only.clone() },
+        { "name": "get_status", "description": "Project manifest and current deployment. `warning` on the deployment tells of a problem while it runs, e.g. that the app ran out of memory.", "inputSchema": name_only.clone() },
         {
             "name": "get_logs",
             "description": "Logs of a deployment. kind=runtime (default): the VM console (boot + app output), live while the VM exists. kind=build: output of the build command (pip/npm errors). kind=deploy: what the pipeline did, step by step.",
@@ -161,12 +163,12 @@ fn tools() -> Value {
         },
         {
             "name": "provision_service",
-            "description": "Add a database to a project even if it was not detected: kind postgres (PostgreSQL 18 with pgvector) or redis (Valkey, Redis-compatible). Waits until it is ready; deploy again so the app gets its env vars.",
+            "description": "Add a database to a project even if it was not detected: kind postgres (PostgreSQL 18 with pgvector), redis (Valkey, Redis-compatible), mysql (MySQL 8.4) or mongo (FerretDB, speaks the MongoDB protocol). Waits until it is ready; deploy again so the app gets its env vars.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "name": { "type": "string" },
-                    "kind": { "type": "string", "enum": ["postgres", "redis", "valkey"] }
+                    "kind": { "type": "string", "enum": ["postgres", "redis", "valkey", "mysql", "mongo"] }
                 },
                 "required": ["name", "kind"]
             }
@@ -191,6 +193,49 @@ fn tools() -> Value {
                     "lines": { "type": "integer", "description": "most recent lines (default 200)" }
                 },
                 "required": ["name", "kind"]
+            }
+        },
+        {
+            "name": "add_volume",
+            "description": "Give the app a persistent disk, mounted at `mount` (e.g. /data), for files that must survive deploys (uploads, SQLite). Deploy again to mount it. One per project; calling it again changes the mount point or grows it. Deploys of an app with a volume have a few seconds of downtime.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string" },
+                    "mount": { "type": "string", "description": "absolute path, e.g. /data" },
+                    "size_mib": { "type": "integer", "description": "default 1024; can only grow" }
+                },
+                "required": ["name", "mount"]
+            }
+        },
+        {
+            "name": "list_backups",
+            "description": "Backups of the project's databases and volume, newest first. Made by create_backup (automatic daily ones only if the operator switched them on) and kept 7 days by default.",
+            "inputSchema": name_only.clone()
+        },
+        {
+            "name": "create_backup",
+            "description": "Back up the project's databases and volume now (the VM is paused for a moment). Do this before a migration or another risky change to data.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string" },
+                    "source": { "type": "string", "enum": ["postgres", "redis", "mysql", "mongo", "volume"], "description": "default: everything" }
+                },
+                "required": ["name"]
+            }
+        },
+        {
+            "name": "restore_backup",
+            "description": "REPLACES the current data of one database or the volume with a backup's, and restarts it. Ask the user first. The replaced data is itself backed up (`previous` in the result).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string" },
+                    "id": { "type": "string", "description": "from list_backups" },
+                    "confirm": { "type": "boolean", "description": "must be true: the user agreed to replace the current data" }
+                },
+                "required": ["name", "id", "confirm"]
             }
         },
         {
@@ -226,6 +271,11 @@ async fn call_tool(ctx: &Ctx, name: &str, args: &Value) -> Result<String> {
             }
             if let Some(port) = args["port"].as_u64() {
                 body["port"] = json!(port);
+            }
+            for (arg, key) in [("memory_mb", "mem_mib"), ("cpus", "vcpus")] {
+                if !args[arg].is_null() {
+                    body[key] = args[arg].clone();
+                }
             }
             let name = arg("name")?;
             let queued = api(ctx, reqwest::Method::POST, &format!("/projects/{name}/deploy"), Some(body)).await?;
@@ -275,6 +325,25 @@ async fn call_tool(ctx: &Ctx, name: &str, args: &Value) -> Result<String> {
                 path.push_str(&format!("?lines={n}"));
             }
             api(ctx, reqwest::Method::GET, &path, None).await
+        }
+        "add_volume" => {
+            let mut body = json!({ "mount": arg("mount")? });
+            if let Some(size) = args["size_mib"].as_u64() {
+                body["size_mib"] = json!(size);
+            }
+            api(ctx, reqwest::Method::PUT, &format!("/projects/{}/volume", arg("name")?), Some(body)).await
+        }
+        "list_backups" => api(ctx, reqwest::Method::GET, &format!("/projects/{}/backups", arg("name")?), None).await,
+        "create_backup" => {
+            let body = json!({ "source": args["source"].as_str() });
+            api(ctx, reqwest::Method::POST, &format!("/projects/{}/backups", arg("name")?), Some(body)).await
+        }
+        "restore_backup" => {
+            if args["confirm"].as_bool() != Some(true) {
+                anyhow::bail!("restore_backup replaces the current data; ask the user, then call it with confirm: true");
+            }
+            let path = format!("/projects/{}/backups/{}/restore", arg("name")?, arg("id")?);
+            api(ctx, reqwest::Method::POST, &path, None).await
         }
         "list_projects" => api(ctx, reqwest::Method::GET, "/projects", None).await,
         "list_deployments" => {

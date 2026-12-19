@@ -5,25 +5,28 @@
 #   sudo images/build-runtime.sh node22     [BASE_ROOTFS]   apps: Node 22
 #   sudo images/build-runtime.sh postgres18 [BASE_ROOTFS]   database VMs: PostgreSQL 18 + pgvector
 #   sudo images/build-runtime.sh valkey9    [BASE_ROOTFS]   database VMs: Valkey 9 (Redis-compatible)
+#   sudo images/build-runtime.sh mysql84    [BASE_ROOTFS]   database VMs: MySQL 8.4 LTS
+#   sudo images/build-runtime.sh ferretdb2  [BASE_ROOTFS]   database VMs: FerretDB 2 (MongoDB apps)
 #
 # Output: $CA_IMAGES_DIR/<name>.ext4 (default /var/lib/cloud-agent/images), grown to $IMAGE_SIZE
 # (default 4G; sparse, so it only uses the space it fills). The analyzer picks the runtime image
 # from the project's language (python -> python312, node -> node22); the control plane picks the
-# database image from the services a project needs (postgres -> postgres18, redis -> valkey9).
-# Needs internet access on the host (apt, nodejs.org, apt.postgresql.org, github.com). Takes a
-# few minutes.
+# database image from the services a project needs (postgres -> postgres18, redis -> valkey9,
+# mysql -> mysql84, mongo -> ferretdb2).
+# Needs internet access on the host (apt, nodejs.org, apt.postgresql.org,
+# repo.mysql.com, github.com). Takes a few minutes.
 #
 # Runtime images get build tools (gcc, make, pkg-config, libpq headers) so dependencies with
 # native code (psycopg2, bcrypt, ...) can compile in the build VM. Database images get a start
-# script (images/ca-postgres.sh, images/ca-valkey.sh) that keeps the data on the VM's volume
+# script (images/ca-<database>.sh) that keeps the data on the VM's volume
 # (/var/lib/ca-data) and creates /run/ca-ready once it accepts clients.
 set -euo pipefail
 
 RUNTIME="${1:-}"
 case "$RUNTIME" in
-  python312 | node22 | postgres18 | valkey9) ;;
+  python312 | node22 | postgres18 | valkey9 | mysql84 | ferretdb2) ;;
   *)
-    echo "usage: sudo $0 python312|node22|postgres18|valkey9 [BASE_ROOTFS]" >&2
+    echo "usage: sudo $0 python312|node22|postgres18|valkey9|mysql84|ferretdb2 [BASE_ROOTFS]" >&2
     exit 2
     ;;
 esac
@@ -105,6 +108,18 @@ printf '#!/bin/sh\nexit 101\n' > "$MNT/usr/sbin/policy-rc.d"
 chmod 755 "$MNT/usr/sbin/policy-rc.d"
 APT_INSTALL="apt-get install -y -q --no-install-recommends -o Dpkg::Options::=--force-confold"
 
+# The PostgreSQL project's apt repository (PGDG), for postgres18 and ferretdb2.
+add_pgdg() {
+  # No distro cluster: the start script creates one on the VM's volume at first boot.
+  mkdir -p "$MNT/etc/postgresql-common"
+  echo "create_main_cluster = false" > "$MNT/etc/postgresql-common/createcluster.conf"
+  in_chroot "apt-get update -q --error-on=any && $APT_INSTALL ca-certificates curl"
+  in_chroot 'install -d /usr/share/postgresql-common/pgdg \
+    && curl -fsSL -o /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc https://www.postgresql.org/media/keys/ACCC4CF8.asc \
+    && . /etc/os-release \
+    && echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] https://apt.postgresql.org/pub/repos/apt ${VERSION_CODENAME}-pgdg main" > /etc/apt/sources.list.d/pgdg.list'
+}
+
 COMMON="ca-certificates curl git build-essential pkg-config libpq-dev"
 case "$RUNTIME" in
   python312)
@@ -138,14 +153,7 @@ case "$RUNTIME" in
     ;;
   postgres18)
     echo "==> apt: PostgreSQL ${PG_MAJOR} + pgvector from apt.postgresql.org (PGDG)"
-    # No distro cluster: ca-postgres creates one on the VM's volume at first boot.
-    mkdir -p "$MNT/etc/postgresql-common"
-    echo "create_main_cluster = false" > "$MNT/etc/postgresql-common/createcluster.conf"
-    in_chroot "apt-get update -q --error-on=any && $APT_INSTALL ca-certificates curl"
-    in_chroot 'install -d /usr/share/postgresql-common/pgdg \
-      && curl -fsSL -o /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc https://www.postgresql.org/media/keys/ACCC4CF8.asc \
-      && . /etc/os-release \
-      && echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] https://apt.postgresql.org/pub/repos/apt ${VERSION_CODENAME}-pgdg main" > /etc/apt/sources.list.d/pgdg.list'
+    add_pgdg
     in_chroot "apt-get update -q --error-on=any && $APT_INSTALL postgresql-${PG_MAJOR} postgresql-${PG_MAJOR}-pgvector \
       && apt-get clean && rm -rf /var/lib/apt/lists/*"
     # ca-app.service runs ca-postgres; the distro's unit stays off.
@@ -169,6 +177,45 @@ case "$RUNTIME" in
       && apt-get autoremove -y -q >/dev/null && apt-get clean && rm -rf /var/lib/apt/lists/*"
     install -m 755 "$SCRIPT_DIR/ca-valkey.sh" "$MNT/usr/local/bin/ca-valkey"
     VERSION="$(in_chroot 'valkey-server --version | cut -d" " -f1-3')"
+    ;;
+  mysql84)
+    echo "==> apt: MySQL 8.4 LTS from repo.mysql.com"
+    in_chroot "apt-get update -q --error-on=any && $APT_INSTALL ca-certificates curl"
+    in_chroot 'install -d /etc/apt/keyrings \
+      && curl -fsSL -o /etc/apt/keyrings/mysql.asc https://repo.mysql.com/RPM-GPG-KEY-mysql-2025 \
+      && . /etc/os-release \
+      && echo "deb [signed-by=/etc/apt/keyrings/mysql.asc] https://repo.mysql.com/apt/ubuntu ${VERSION_CODENAME} mysql-8.4-lts" > /etc/apt/sources.list.d/mysql.list'
+    # Only the server and client programs: the full server package would create a database on
+    # this disk, but ca-mysql creates it on the VM's volume.
+    in_chroot "apt-get update -q --error-on=any \
+      && $APT_INSTALL mysql-community-server-core mysql-community-client-core mysql-community-client \
+      && (id mysql >/dev/null 2>&1 || useradd --system --user-group --home-dir /nonexistent --shell /usr/sbin/nologin mysql) \
+      && apt-get clean && rm -rf /var/lib/apt/lists/*"
+    install -m 755 "$SCRIPT_DIR/ca-mysql.sh" "$MNT/usr/local/bin/ca-mysql"
+    VERSION="$(in_chroot 'mysqld --version' | sed 's/.*Ver /MySQL /')"
+    ;;
+  ferretdb2)
+    # These two must match: FerretDB's release notes name the documentdb version it needs.
+    FERRETDB_VERSION="${FERRETDB_VERSION:-2.7.0}"
+    DOCUMENTDB_VERSION="${DOCUMENTDB_VERSION:-0.107.0}"
+    FERRETDB_PG=17
+    [[ "$(uname -m)" == x86_64 ]] || { echo "ferretdb2 is only set up for x86_64" >&2; exit 1; }
+    echo "==> PostgreSQL ${FERRETDB_PG} (PGDG) + documentdb ${DOCUMENTDB_VERSION} + FerretDB ${FERRETDB_VERSION} (github.com/FerretDB)"
+    GH=https://github.com/FerretDB
+    curl -fsSL -o "$DOWNLOADS/documentdb.deb" \
+      "$GH/documentdb/releases/download/v${DOCUMENTDB_VERSION}-ferretdb-${FERRETDB_VERSION}/ubuntu24.04-postgresql-${FERRETDB_PG}-documentdb_${DOCUMENTDB_VERSION}.ferretdb.${FERRETDB_VERSION}_amd64.deb"
+    curl -fsSL -o "$DOWNLOADS/ferretdb.deb" "$GH/FerretDB/releases/download/v${FERRETDB_VERSION}/ferretdb-amd64-linux.deb"
+    add_pgdg
+    mkdir -p "$MNT/tmp/ca-debs"
+    cp "$DOWNLOADS"/*.deb "$MNT/tmp/ca-debs/"
+    chmod -R a+rX "$MNT/tmp/ca-debs"
+    in_chroot "apt-get update -q --error-on=any \
+      && $APT_INSTALL postgresql-${FERRETDB_PG} /tmp/ca-debs/documentdb.deb /tmp/ca-debs/ferretdb.deb \
+      && rm -rf /tmp/ca-debs && apt-get clean && rm -rf /var/lib/apt/lists/*"
+    in_chroot "systemctl disable postgresql.service ferretdb.service >/dev/null 2>&1 || true"
+    sed "s/__PG_MAJOR__/${FERRETDB_PG}/" "$SCRIPT_DIR/ca-ferretdb.sh" > "$MNT/usr/local/bin/ca-ferretdb"
+    chmod 755 "$MNT/usr/local/bin/ca-ferretdb"
+    VERSION="FerretDB ${FERRETDB_VERSION}, documentdb ${DOCUMENTDB_VERSION}, $(in_chroot "/usr/lib/postgresql/${FERRETDB_PG}/bin/postgres --version")"
     ;;
 esac
 

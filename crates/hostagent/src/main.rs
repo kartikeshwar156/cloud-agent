@@ -8,17 +8,25 @@
 //!   GET    /vms/{id}/logs       last 200 lines of the guest serial console
 //!   GET    /vms/{id}/ready      one health probe (port open / app active), from the host
 //!   POST   /vms/{id}/pause | /resume | /snapshot
+//!   POST   /vms/{id}/stop        stop cleanly, keep the disk and IP, free the volumes
+//!   POST   /vms/{id}/start       boot a stopped VM again as it was
 //!   DELETE /vms/{id}             a durable VM shuts down cleanly; its volumes are kept
 //!   POST   /builds              BuildRequest -> BuildResult (runs a build VM, waits for it)
 //!   DELETE /builds/{id}         delete an unused build artifact
-//!   GET    /volumes             persistent disks for database VMs
+//!   GET    /volumes             persistent disks (databases, app volumes)
 //!   POST   /volumes             VolumeRequest -> VolumeInfo (201 new, 200 existing)
 //!   GET    /volumes/{id}
 //!   DELETE /volumes/{id}        deletes the data; refused while a VM uses it
+//!   POST   /volumes/{id}/resize  grow it; the VM that uses it is stopped meanwhile
+//!   GET    /backups             copies of volumes, newest first
+//!   POST   /backups             CreateBackupRequest -> BackupInfo (the VM is paused meanwhile)
+//!   DELETE /backups/{id}
+//!   POST   /backups/{id}/restore  replace the volume's data; backs up the current data first
 //!
 //! Durable VMs (`CreateVmRequest.durable`, the databases) are saved in `<state>/specs/`, booted
 //! again when they exit and when the host agent starts, always on the same IP.
 
+mod backups;
 mod config;
 mod error;
 mod routes;
@@ -41,6 +49,7 @@ async fn main() -> Result<()> {
     tokio::fs::create_dir_all(&cfg.work_dir).await?;
     tokio::fs::create_dir_all(&cfg.artifacts_dir).await?;
     tokio::fs::create_dir_all(&cfg.volumes_dir).await?;
+    tokio::fs::create_dir_all(&cfg.backups_dir).await?;
     tokio::fs::create_dir_all(&cfg.specs_dir).await?;
     network::setup_host_networking(&cfg.protected_ports).await?;
 

@@ -2,15 +2,15 @@
 //!
 //! Two modes ([`ServicesMode`], env `CA_SERVICES_MODE`):
 //! - `vm` (default): each project gets its own database microVM per kind, with a volume
-//!   ([`vm`]: Postgres 18 + pgvector, Valkey 9). The control plane runs them.
+//!   ([`vm`]: Postgres 18 + pgvector, Valkey 9, MySQL 8.4, FerretDB 2). The control plane runs them.
 //! - `shared`: a role + database on one shared server per kind (below).
 //!
 //! | kind           | vm mode            | shared mode                                    |
 //! |----------------|--------------------|------------------------------------------------|
 //! | postgres       | working (postgres18) | working: one database + role per project     |
 //! | redis          | working (valkey9)  | TODO                                           |
-//! | mongo          | Phase 2F (FerretDB) | TODO: FerretDB on Postgres (MongoDB is SSPL)  |
-//! | mysql          | Phase 2E (MySQL 8.4) | TODO: one database + user per project        |
+//! | mongo          | working (ferretdb2) | TODO: FerretDB on Postgres (MongoDB is SSPL)  |
+//! | mysql          | working (mysql84)  | TODO: one database + user per project        |
 //! | object_storage | -                  | TODO: Garage / SeaweedFS, or resell R2/B2       |
 //! | email          | -                  | TODO: an API in front of SES/Postmark           |
 //! | auth           | -                  | TODO: per-project OIDC issuer (Zitadel, Ory)    |

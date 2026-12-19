@@ -6,6 +6,7 @@
 //! ```text
 //!  app VM (replaced each deploy) ──5432──► <project>-postgres VM (volume, fixed IP)
 //!                                └─6379──► <project>-valkey VM   (volume, fixed IP)
+//!  also: <project>-mysql (3306) and <project>-ferretdb (27017, for MongoDB apps)
 //! ```
 //!
 //! The VM gets the credentials as env (`CA_DB_*`); its start script (`images/ca-*.sh`) applies
@@ -57,17 +58,43 @@ pub const VALKEY: Engine = Engine {
     volume_mib: 512,
 };
 
-/// Every engine that runs in its own VM.
-pub const ENGINES: [Engine; 2] = [POSTGRES, VALKEY];
+/// Oracle's MySQL 8.4 LTS.
+pub const MYSQL: Engine = Engine {
+    kind: ServiceKind::Mysql,
+    name: "mysql",
+    image: "mysql84",
+    port: 3306,
+    start_command: "/usr/local/bin/ca-mysql",
+    vcpus: 1,
+    mem_mib: 768,
+    volume_mib: 2048,
+};
 
-/// The engine for a service kind, if it can run in its own VM yet. MySQL and FerretDB (Mongo)
-/// follow in Phase 2E/2F; storage, email and auth are not databases.
+/// For MongoDB apps. FerretDB 2 speaks the MongoDB protocol and stores the documents in a
+/// Postgres in the same VM. Not MongoDB itself: its licence (SSPL) forbids offering it as a
+/// service.
+pub const FERRETDB: Engine = Engine {
+    kind: ServiceKind::Mongo,
+    name: "ferretdb",
+    image: "ferretdb2",
+    port: 27017,
+    start_command: "/usr/local/bin/ca-ferretdb",
+    vcpus: 1,
+    mem_mib: 768,
+    volume_mib: 1024,
+};
+
+/// Every engine that runs in its own VM.
+pub const ENGINES: [Engine; 4] = [POSTGRES, VALKEY, MYSQL, FERRETDB];
+
+/// A project's app volume, next to its databases' volumes: `shop` -> `shop-data`.
+pub fn app_volume_id(project: &str) -> String {
+    format!("{project}-data")
+}
+
+/// The engine for a service kind. None: storage, email and auth are not databases.
 pub fn engine(kind: ServiceKind) -> Option<Engine> {
-    match kind {
-        ServiceKind::Postgres => Some(POSTGRES),
-        ServiceKind::Redis => Some(VALKEY),
-        _ => None,
-    }
+    ENGINES.into_iter().find(|e| e.kind == kind)
 }
 
 impl Engine {
@@ -76,13 +103,22 @@ impl Engine {
         format!("{project}-{}", self.name)
     }
 
+    /// Name of the project's database and user.
+    fn ident(&self, project: &str) -> String {
+        let mut ident = sql_ident(project);
+        if self.kind == ServiceKind::Mysql {
+            ident.truncate(32); // MySQL's longest user name
+        }
+        ident
+    }
+
     /// Env of the database VM: what its start script needs.
     pub fn vm_env(&self, project: &str, password: &str) -> BTreeMap<String, String> {
         let mut env = BTreeMap::new();
         env.insert("CA_DB_PASSWORD".into(), password.into());
-        if self.kind == ServiceKind::Postgres {
-            env.insert("CA_DB_NAME".into(), sql_ident(project));
-            env.insert("CA_DB_USER".into(), sql_ident(project));
+        if self.kind != ServiceKind::Redis {
+            env.insert("CA_DB_NAME".into(), self.ident(project));
+            env.insert("CA_DB_USER".into(), self.ident(project));
         }
         env
     }
@@ -90,11 +126,12 @@ impl Engine {
     /// Env of the project's app VMs. `ip` is the database VM's fixed address.
     pub fn app_env(&self, project: &str, ip: &str, password: &str) -> BTreeMap<String, String> {
         let port = self.port;
+        let ident = self.ident(project);
+        let url = self.url(project, ip, password);
         let mut env = BTreeMap::new();
         match self.kind {
             ServiceKind::Postgres => {
-                let ident = sql_ident(project);
-                env.insert("DATABASE_URL".into(), format!("postgres://{ident}:{password}@{ip}:{port}/{ident}"));
+                env.insert("DATABASE_URL".into(), url);
                 env.insert("PGHOST".into(), ip.into());
                 env.insert("PGPORT".into(), port.to_string());
                 env.insert("PGUSER".into(), ident.clone());
@@ -102,29 +139,48 @@ impl Engine {
                 env.insert("PGDATABASE".into(), ident);
             }
             ServiceKind::Redis => {
-                // `redis://:password@host` works with every client (no username: the default user).
-                let url = format!("redis://:{password}@{ip}:{port}/0");
                 env.insert("REDIS_URL".into(), url.clone());
                 env.insert("VALKEY_URL".into(), url);
                 env.insert("REDIS_HOST".into(), ip.into());
                 env.insert("REDIS_PORT".into(), port.to_string());
                 env.insert("REDIS_PASSWORD".into(), password.into());
             }
+            ServiceKind::Mysql => {
+                // A project that also has Postgres keeps Postgres in DATABASE_URL (see deploy.rs).
+                env.insert("DATABASE_URL".into(), url.clone());
+                env.insert("MYSQL_URL".into(), url);
+                env.insert("MYSQL_HOST".into(), ip.into());
+                env.insert("MYSQL_PORT".into(), port.to_string());
+                env.insert("MYSQL_USER".into(), ident.clone());
+                env.insert("MYSQL_PASSWORD".into(), password.into());
+                env.insert("MYSQL_DATABASE".into(), ident);
+            }
+            ServiceKind::Mongo => {
+                // The names apps use most; there is no single standard one.
+                env.insert("MONGODB_URI".into(), url.clone());
+                env.insert("MONGO_URL".into(), url);
+                env.insert("MONGODB_DATABASE".into(), ident);
+            }
             _ => {}
         }
         env
     }
 
+    fn url(&self, project: &str, ip: &str, password: &str) -> String {
+        let (ident, port) = (self.ident(project), self.port);
+        match self.kind {
+            ServiceKind::Mysql => format!("mysql://{ident}:{password}@{ip}:{port}/{ident}"),
+            // Users live in the admin database, as in MongoDB.
+            ServiceKind::Mongo => format!("mongodb://{ident}:{password}@{ip}:{port}/{ident}?authSource=admin"),
+            // `redis://:password@host` works with every client (no username: the default user).
+            ServiceKind::Redis => format!("redis://:{password}@{ip}:{port}/0"),
+            _ => format!("postgres://{ident}:{password}@{ip}:{port}/{ident}"),
+        }
+    }
+
     /// The URL an app uses, with the password masked (safe to show).
     pub fn masked_url(&self, project: &str, ip: &str) -> String {
-        let port = self.port;
-        match self.kind {
-            ServiceKind::Postgres => {
-                let ident = sql_ident(project);
-                format!("postgres://{ident}:****@{ip}:{port}/{ident}")
-            }
-            _ => format!("redis://:****@{ip}:{port}/0"),
-        }
+        self.url(project, ip, "****")
     }
 }
 
@@ -151,6 +207,29 @@ mod tests {
         assert_eq!((e.vm_id("shop").as_str(), e.image, e.port), ("shop-valkey", "valkey9", 6379));
         assert_eq!(e.app_env("shop", "172.16.4.2", "pw")["REDIS_URL"], "redis://:pw@172.16.4.2:6379/0");
         assert!(!e.vm_env("shop", "pw").contains_key("CA_DB_NAME"));
-        assert!(engine(ServiceKind::Mysql).is_none(), "Phase 2E");
+        assert!(engine(ServiceKind::Email).is_none(), "not a database");
+    }
+
+    #[test]
+    fn mysql_names_fit_its_limits() {
+        let e = engine(ServiceKind::Mysql).unwrap();
+        assert_eq!((e.vm_id("shop").as_str(), e.image, e.port), ("shop-mysql", "mysql84", 3306));
+        let long = "a-project-name-of-32-characters-";
+        let vm = e.vm_env(long, "pw");
+        assert_eq!(vm["CA_DB_USER"].len(), 32);
+        let app = e.app_env(long, "172.16.5.2", "pw");
+        assert_eq!(app["MYSQL_USER"], vm["CA_DB_USER"]);
+        assert_eq!(app["MYSQL_DATABASE"], vm["CA_DB_NAME"]);
+        assert_eq!(e.app_env("shop", "172.16.5.2", "pw")["DATABASE_URL"], "mysql://app_shop:pw@172.16.5.2:3306/app_shop");
+    }
+
+    #[test]
+    fn ferretdb_serves_mongodb_clients() {
+        let e = engine(ServiceKind::Mongo).unwrap();
+        assert_eq!((e.vm_id("shop").as_str(), e.image), ("shop-ferretdb", "ferretdb2"));
+        let app = e.app_env("shop", "172.16.6.2", "pw");
+        assert_eq!(app["MONGODB_URI"], "mongodb://app_shop:pw@172.16.6.2:27017/app_shop?authSource=admin");
+        assert!(!app.contains_key("DATABASE_URL"));
+        assert!(!e.masked_url("shop", "172.16.6.2").contains("pw"));
     }
 }

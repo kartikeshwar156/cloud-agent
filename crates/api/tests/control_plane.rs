@@ -15,8 +15,8 @@ use axum::http::StatusCode;
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use proto::{
-    BuildRequest, BuildResult, CreateVmRequest, LogsResponse, ReadyResponse, VmInfo, VolumeInfo, VolumeRequest,
-    WorkloadKind,
+    BackupInfo, BuildRequest, BuildResult, CreateBackupRequest, CreateVmRequest, LogsResponse, ReadyResponse,
+    ResizeVolumeRequest, RestoreResult, VmInfo, VolumeInfo, VolumeRequest, WorkloadKind,
 };
 use serde_json::{json, Value};
 use sqlx::{Connection, PgConnection};
@@ -49,11 +49,44 @@ struct Fake {
     created: Vec<(String, CreateVmRequest)>,
     /// Images that are "not installed": creating a VM from one fails with image_missing.
     missing_images: BTreeSet<String>,
+    /// Newest last.
+    backups: Vec<BackupInfo>,
+    /// Stops and starts of VMs, in order, e.g. `stop shop-123`.
+    switches: Vec<String>,
     /// Database VMs never become ready.
     services_never_ready: bool,
+    /// Every app VM reports that its app ran out of memory.
+    out_of_memory: bool,
 }
 
 impl Fake {
+    /// The VM that has the volume now. A stopped VM gave it back.
+    fn holder(&self, volume: &str) -> Option<String> {
+        let has = |v: &&VmInfo| v.state != "stopped" && v.volumes.iter().any(|x| x == volume);
+        self.vms.values().find(has).map(|v| v.id.clone())
+    }
+
+    fn volume(&self, id: &str) -> Option<VolumeInfo> {
+        let attached_to = self.holder(id);
+        self.volumes.get(id).cloned().map(|v| VolumeInfo { attached_to, ..v })
+    }
+
+    fn add_backup(&mut self, volume: &str, reason: &str) -> BackupInfo {
+        let v = self.volumes[volume].clone();
+        let b = BackupInfo {
+            id: format!("{volume}-{}", 1000 + self.backups.len()),
+            volume: volume.into(),
+            reason: reason.into(),
+            size_mib: v.size_mib,
+            stored_bytes: 1 << 20,
+            paused_ms: 5,
+            created_at_unix: unix_now(),
+            uuid: v.uuid,
+        };
+        self.backups.push(b.clone());
+        b
+    }
+
     fn creates_of(&self, id: &str) -> usize {
         self.created.iter().filter(|(i, _)| i == id).count()
     }
@@ -78,6 +111,16 @@ enum ReadyMode {
 
 type FakeState = Arc<Mutex<Fake>>;
 
+type FakeError = (StatusCode, Json<Value>);
+
+fn refuse(status: StatusCode, msg: impl Into<String>) -> FakeError {
+    (status, Json(json!({ "error": msg.into() })))
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs()
+}
+
 fn vm_info(id: &str, index: u8, port: Option<u16>) -> VmInfo {
     VmInfo {
         id: id.into(),
@@ -94,6 +137,17 @@ fn vm_info(id: &str, index: u8, port: Option<u16>) -> VmInfo {
         pid: Some(1000 + index as u32),
         state: "running".into(),
         work_dir: format!("/tmp/{id}"),
+    }
+}
+
+fn volume_info(id: &str, size_mib: u32) -> VolumeInfo {
+    VolumeInfo {
+        id: id.into(),
+        size_mib,
+        uuid: format!("uuid-{id}"),
+        path: format!("/volumes/{id}.ext4"),
+        attached_to: None,
+        created_at_unix: unix_now(),
     }
 }
 
@@ -127,6 +181,9 @@ async fn spawn_fake_hostagent() -> (String, FakeState) {
                 for m in &req.volumes {
                     if !f.volumes.contains_key(&m.volume) {
                         return Err((StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": format!("volume {} does not exist", m.volume) }))));
+                    }
+                    if let Some(vm) = f.holder(&m.volume) {
+                        return Err(refuse(StatusCode::CONFLICT, format!("volume {} is attached to VM {vm}", m.volume)));
                     }
                 }
                 for l in &req.links {
@@ -190,7 +247,7 @@ async fn spawn_fake_hostagent() -> (String, FakeState) {
                 let mut f = f.lock().unwrap();
                 let Some(vm) = f.vms.get(&id).cloned() else { return Err(StatusCode::NOT_FOUND) };
                 f.ready_calls += 1;
-                let mut r = ReadyResponse { id, ready: true, exited: false, app_restarts: Some(0), detail: "ok".into() };
+                let mut r = ReadyResponse { id, ready: true, exited: false, app_restarts: Some(0), out_of_memory: f.out_of_memory, detail: "ok".into() };
                 if vm.kind == WorkloadKind::Service {
                     if f.services_never_ready {
                         r.ready = false;
@@ -226,29 +283,100 @@ async fn spawn_fake_hostagent() -> (String, FakeState) {
             }),
         )
         .route(
+            "/vms/{id}/stop",
+            post(|State(f): State<FakeState>, Path(id): Path<String>| async move {
+                let mut f = f.lock().unwrap();
+                f.switches.push(format!("stop {id}"));
+                let vm = f.vms.get_mut(&id).ok_or(StatusCode::NOT_FOUND)?;
+                vm.state = "stopped".into();
+                Ok::<_, StatusCode>(Json(vm.clone()))
+            }),
+        )
+        .route(
+            "/vms/{id}/start",
+            post(|State(f): State<FakeState>, Path(id): Path<String>| async move {
+                let mut f = f.lock().unwrap();
+                f.switches.push(format!("start {id}"));
+                let volumes = f.vms.get(&id).ok_or(refuse(StatusCode::NOT_FOUND, "no such VM"))?.volumes.clone();
+                if let Some(vm) = volumes.iter().find_map(|v| f.holder(v)).filter(|vm| *vm != id) {
+                    return Err(refuse(StatusCode::CONFLICT, format!("its volume is attached to VM {vm}")));
+                }
+                let vm = f.vms.get_mut(&id).unwrap();
+                vm.state = "running".into();
+                Ok(Json(vm.clone()))
+            }),
+        )
+        .route(
             "/volumes",
-            post(|State(f): State<FakeState>, Json(req): Json<VolumeRequest>| async move {
+            get(|State(f): State<FakeState>| async move {
+                let f = f.lock().unwrap();
+                Json(f.volumes.keys().filter_map(|id| f.volume(id)).collect::<Vec<_>>())
+            })
+            .post(|State(f): State<FakeState>, Json(req): Json<VolumeRequest>| async move {
                 let mut f = f.lock().unwrap();
                 if let Some(v) = f.volumes.get(&req.id) {
                     return (StatusCode::OK, Json(v.clone()));
                 }
-                let v = VolumeInfo {
-                    id: req.id.clone(),
-                    size_mib: req.size_mib,
-                    uuid: format!("uuid-{}", req.id),
-                    path: format!("/volumes/{}.ext4", req.id),
-                    attached_to: None,
-                    created_at_unix: 0,
-                };
+                let v = volume_info(&req.id, req.size_mib);
                 f.volumes.insert(req.id, v.clone());
                 (StatusCode::CREATED, Json(v))
             }),
         )
         .route(
-            "/volumes/{id}",
-            delete(|State(f): State<FakeState>, Path(id): Path<String>| async move {
+            "/volumes/{id}/resize",
+            post(|State(f): State<FakeState>, Path(id): Path<String>, Json(req): Json<ResizeVolumeRequest>| async move {
                 let mut f = f.lock().unwrap();
-                if f.vms.values().any(|v| v.volumes.contains(&id)) {
+                let v = f.volumes.get_mut(&id).ok_or(refuse(StatusCode::NOT_FOUND, "no such volume"))?;
+                if req.size_mib < v.size_mib {
+                    return Err(refuse(StatusCode::CONFLICT, "volumes can only grow"));
+                }
+                v.size_mib = req.size_mib;
+                Ok(Json(f.volume(&id)))
+            }),
+        )
+        .route(
+            "/backups",
+            get(|State(f): State<FakeState>| async move {
+                Json(f.lock().unwrap().backups.iter().rev().cloned().collect::<Vec<_>>())
+            })
+            .post(|State(f): State<FakeState>, Json(req): Json<CreateBackupRequest>| async move {
+                let mut f = f.lock().unwrap();
+                if !f.volumes.contains_key(&req.volume) {
+                    return Err(refuse(StatusCode::NOT_FOUND, "no such volume"));
+                }
+                Ok((StatusCode::CREATED, Json(f.add_backup(&req.volume, &req.reason))))
+            }),
+        )
+        .route(
+            "/backups/{id}",
+            delete(|State(f): State<FakeState>, Path(id): Path<String>| async move {
+                f.lock().unwrap().backups.retain(|b| b.id != id);
+                StatusCode::NO_CONTENT
+            }),
+        )
+        .route(
+            "/backups/{id}/restore",
+            post(|State(f): State<FakeState>, Path(id): Path<String>| async move {
+                let mut f = f.lock().unwrap();
+                let b = f.backups.iter().find(|b| b.id == id).cloned().ok_or(refuse(StatusCode::NOT_FOUND, "no such backup"))?;
+                let previous = f.volumes.contains_key(&b.volume).then(|| f.add_backup(&b.volume, "pre-restore"));
+                let size_mib = b.size_mib;
+                f.volumes
+                    .entry(b.volume.clone())
+                    .and_modify(|v| v.size_mib = v.size_mib.max(size_mib))
+                    .or_insert_with(|| volume_info(&b.volume, size_mib));
+                let restarted_vm = f.holder(&b.volume);
+                Ok::<_, FakeError>(Json(RestoreResult { restored: b, previous, restarted_vm }))
+            }),
+        )
+        .route(
+            "/volumes/{id}",
+            get(|State(f): State<FakeState>, Path(id): Path<String>| async move {
+                f.lock().unwrap().volume(&id).map(Json).ok_or(StatusCode::NOT_FOUND)
+            })
+            .delete(|State(f): State<FakeState>, Path(id): Path<String>| async move {
+                let mut f = f.lock().unwrap();
+                if f.holder(&id).is_some() {
                     return StatusCode::CONFLICT;
                 }
                 if f.volumes.remove(&id).is_some() { StatusCode::NO_CONTENT } else { StatusCode::NOT_FOUND }
@@ -321,6 +449,11 @@ fn config_vm(db_url: &str, hostagent_url: &str, workers: usize) -> Config {
         worker_stable: Duration::from_millis(300),
         build_timeout: Duration::from_secs(60),
         service_timeout: Duration::from_secs(2),
+        // Tests call backups::run_due themselves.
+        backup_interval: Duration::from_secs(86_400),
+        max_app_mem_mib: 4096,
+        max_app_vcpus: 4,
+        backup_keep_days: 7,
         secret_key: api::secrets::SecretKey::from_bytes([7; 32]),
     }
 }
@@ -770,6 +903,84 @@ async fn an_app_that_never_answers_fails_its_health_check_and_keeps_its_console(
 }
 
 #[tokio::test]
+async fn the_size_of_an_app_is_chosen_checked_and_kept() {
+    let Some(h) = harness(1).await else { return };
+    h.create_hello("size").await;
+    let size_sent = |id: &str| {
+        let r = h.fake.lock().unwrap().create_req(id);
+        (r.mem_mib, r.vcpus)
+    };
+
+    let id = h.deploy("size").await;
+    let d = h.wait_settled("size", &id).await;
+    assert_eq!((&d["mem_mib"], &d["vcpus"]), (&json!(512), &json!(1)), "{d}");
+    assert_eq!(size_sent(&id), (512, 1));
+
+    let id = h.deploy_with("size", json!({ "mem_mib": 1024, "vcpus": 2 })).await;
+    assert_eq!(h.wait_settled("size", &id).await["status"], "running");
+    assert_eq!(size_sent(&id), (1024, 2));
+
+    // Later deploys keep it, and one value can change without the other.
+    let id = h.deploy("size").await;
+    h.wait_settled("size", &id).await;
+    assert_eq!(size_sent(&id), (1024, 2));
+    let id = h.deploy_with("size", json!({ "mem_mib": 2048 })).await;
+    h.wait_settled("size", &id).await;
+    assert_eq!(size_sent(&id), (2048, 2));
+
+    for (body, want) in [
+        (json!({ "mem_mib": 64 }), "memory must be 128 to 4096 MB"),
+        (json!({ "mem_mib": 4097 }), "memory must be 128 to 4096 MB"),
+        (json!({ "vcpus": 0 }), "cpus must be 1 to 4"),
+        (json!({ "vcpus": 5, "mem_mib": 128 }), "cpus must be 1 to 4"),
+    ] {
+        let (s, e) = h.post("/projects/size/deploy", body).await;
+        assert_eq!((s, e["error"].as_str()), (StatusCode::BAD_REQUEST, Some(want)));
+    }
+    let id = h.deploy("size").await;
+    h.wait_settled("size", &id).await;
+    assert_eq!(size_sent(&id), (2048, 2), "a refused request changes nothing");
+}
+
+#[tokio::test]
+async fn running_out_of_memory_is_reported_with_what_to_do() {
+    let Some(h) = harness(1).await else { return };
+    h.create_hello("oom").await;
+    let first = h.deploy("oom").await;
+    assert_eq!(h.wait_settled("oom", &first).await["status"], "running");
+    let st = &h.running.state;
+    assert!(api::reconcile::run_once(st).await.unwrap().out_of_memory.is_empty());
+    assert!(h.get("/projects/oom").await.1["deployment"]["warning"].is_null());
+
+    // While it runs: a warning, once. It keeps serving.
+    h.fake.lock().unwrap().out_of_memory = true;
+    assert_eq!(api::reconcile::run_once(st).await.unwrap().out_of_memory, std::slice::from_ref(&first));
+    assert!(api::reconcile::run_once(st).await.unwrap().out_of_memory.is_empty(), "said once");
+    let (_, p) = h.get("/projects/oom").await;
+    let want = "the app ran out of memory (512 MB); give it more with `ca deploy oom --memory 1024`";
+    assert_eq!((&p["deployment"]["status"], &p["deployment"]["warning"]), (&json!("running"), &json!(want)));
+
+    // During a deploy: the reason it failed.
+    h.fake.lock().unwrap().ready = ReadyMode::Never;
+    let bad = h.deploy_with("oom", json!({ "mem_mib": 4096 })).await;
+    let d = h.wait_settled("oom", &bad).await;
+    assert_eq!(d["error_code"], "out_of_memory", "{d}");
+    let err = d["error"].as_str().unwrap();
+    assert!(err.starts_with("the app ran out of memory (4096 MB, the most allowed)"), "{err}");
+    assert!(err.contains("did not answer on port"), "{err}");
+
+    // The next good deployment starts without a warning.
+    {
+        let mut f = h.fake.lock().unwrap();
+        f.ready = ReadyMode::Ready;
+        f.out_of_memory = false;
+    }
+    let id = h.deploy("oom").await;
+    let d = h.wait_settled("oom", &id).await;
+    assert!(d["status"] == "running" && d["warning"].is_null(), "{d}");
+}
+
+#[tokio::test]
 async fn workers_have_no_port_and_must_stay_up() {
     let Some(h) = harness(1).await else { return };
     h.create("jobs", "python-worker").await;
@@ -1061,4 +1272,236 @@ async fn a_missing_database_image_or_a_database_that_never_starts_fails_the_depl
     assert!(err.contains("database VM shop-postgres (postgres18) was not ready within 2s"), "{err}");
     assert!(err.contains("console of shop-postgres"), "the console tail is in the error: {err}");
     assert_eq!(d["services"][0]["ready"], false);
+}
+
+// ---------------------------------------------------------------- Phase 2 round 2
+
+#[tokio::test]
+async fn mysql_and_mongodb_apps_get_their_own_databases() {
+    let Some(h) = harness_vm(1).await else { return };
+    h.create("my", "python-mysql").await;
+    let id = h.deploy("my").await;
+    let d = h.wait_settled("my", &id).await;
+    assert_eq!(d["status"], "running", "{d}");
+    let (db, app) = {
+        let f = h.fake.lock().unwrap();
+        (f.create_req("my-mysql"), f.create_req(&id))
+    };
+    assert_eq!((db.image.as_deref(), db.port, db.durable), (Some("mysql84"), Some(3306), true));
+    assert!(app.env["DATABASE_URL"].starts_with("mysql://app_my:"), "{:?}", app.env);
+    assert_eq!(url_password(&app.env["MYSQL_URL"]), db.env["CA_DB_PASSWORD"]);
+    assert_eq!((app.links[0].vm.as_str(), app.links[0].port), ("my-mysql", 3306));
+
+    h.create("mg", "python-mongo").await;
+    let id = h.deploy("mg").await;
+    assert_eq!(h.wait_settled("mg", &id).await["status"], "running");
+    let app = h.fake.lock().unwrap().create_req(&id);
+    assert!(app.env["MONGODB_URI"].starts_with("mongodb://app_mg:"), "{:?}", app.env);
+    assert_eq!(h.fake.lock().unwrap().create_req("mg-ferretdb").image.as_deref(), Some("ferretdb2"));
+
+    // With Postgres too, DATABASE_URL is Postgres; MySQL is still in MYSQL_URL.
+    let (s, v) = h.post("/projects/my/services", json!({ "kind": "postgres" })).await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+    let id = h.deploy("my").await;
+    assert_eq!(h.wait_settled("my", &id).await["status"], "running");
+    let app = h.fake.lock().unwrap().create_req(&id);
+    assert!(app.env["DATABASE_URL"].starts_with("postgres://"), "{:?}", app.env);
+    assert!(app.env["MYSQL_URL"].starts_with("mysql://"));
+    let (_, log) = h.logs("my", "kind=deploy").await;
+    assert!(lines(&log).iter().any(|l| l.contains("DATABASE_URL is already set")), "{log}");
+}
+
+#[tokio::test]
+async fn an_app_volume_moves_to_the_new_vm_and_back_if_it_fails() {
+    let Some(h) = harness_vm(1).await else { return };
+    h.create_hello("notes").await;
+    let path = "/projects/notes/volume";
+    let (s, e) = h.get(path).await;
+    assert_eq!((s, e["code"].as_str()), (StatusCode::NOT_FOUND, Some("not_found")));
+    let (s, _) = h.call(reqwest::Method::PUT, path, Some(json!({ "mount": "/etc" }))).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+
+    // Added while a version without it runs: that one is only replaced, as always.
+    let first = h.deploy("notes").await;
+    assert_eq!(h.wait_settled("notes", &first).await["status"], "running");
+    let (s, v) = h.call(reqwest::Method::PUT, path, Some(json!({ "mount": "/data/" }))).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!((v["volume"].as_str(), v["mount"].as_str(), v["size_mib"].as_u64()), (Some("notes-data"), Some("/data"), Some(1024)));
+    assert!(v["attached_to"].is_null());
+    let second = h.deploy("notes").await;
+    assert_eq!(h.wait_settled("notes", &second).await["status"], "running");
+    let req = h.fake.lock().unwrap().create_req(&second);
+    assert_eq!((req.volumes[0].volume.as_str(), req.volumes[0].mount.as_str()), ("notes-data", "/data"));
+    assert!(h.fake.lock().unwrap().switches.is_empty());
+    assert_eq!(h.get(path).await.1["attached_to"], json!(second));
+
+    // Now the old VM must let go of it first. It is removed once the new one is healthy.
+    let third = h.deploy("notes").await;
+    assert_eq!(h.wait_settled("notes", &third).await["status"], "running");
+    assert_eq!(h.fake.lock().unwrap().switches, [format!("stop {second}")]);
+    assert_eq!(h.get(path).await.1["attached_to"], json!(third));
+
+    // The new version never answers: its VM goes, the old one runs again and still serves.
+    h.fake.lock().unwrap().switches.clear();
+    h.fake.lock().unwrap().ready = ReadyMode::Never;
+    let broken = h.deploy("notes").await;
+    let d = h.wait_settled("notes", &broken).await;
+    assert_eq!(d["error_code"], "health_check_failed", "{d}");
+    assert_eq!(h.fake.lock().unwrap().switches, [format!("stop {third}"), format!("start {third}")]);
+    assert_eq!(h.get("/projects/notes").await.1["deployment"]["id"], json!(third));
+    {
+        let f = h.fake.lock().unwrap();
+        assert!(!f.vms.contains_key(&broken));
+        assert_eq!(f.vms[&third].state, "running");
+    }
+    let (s, log) = h.logs("notes", &format!("deployment={broken}")).await;
+    assert_eq!((s, log["source"].as_str()), (StatusCode::OK, Some("stored")), "its console was kept");
+
+    // The same when its VM can't even boot.
+    h.fake.lock().unwrap().ready = ReadyMode::Ready;
+    h.fake.lock().unwrap().fail_create = Some("no memory".into());
+    let broken = h.deploy("notes").await;
+    assert_eq!(h.wait_settled("notes", &broken).await["error_code"], "boot_failed");
+    assert_eq!(h.fake.lock().unwrap().vms[&third].state, "running");
+    h.fake.lock().unwrap().fail_create = None;
+
+    // A control plane that died in between leaves it stopped: reconcile starts it.
+    h.fake.lock().unwrap().vms.get_mut(&third).unwrap().state = "stopped".into();
+    let (_, r) = h.post("/admin/reconcile", json!({})).await;
+    assert_eq!(r["repaired"], json!([third]), "{r}");
+    assert_eq!(r["lost"], json!([]));
+    assert_eq!(h.fake.lock().unwrap().vms[&third].state, "running");
+}
+
+#[tokio::test]
+async fn an_app_volume_keeps_its_data_unless_asked() {
+    let Some(h) = harness_vm(1).await else { return };
+    h.create_hello("notes").await;
+    let path = "/projects/notes/volume";
+    let put = |mib: u32| h.call(reqwest::Method::PUT, path, Some(json!({ "mount": "/data", "size_mib": mib })));
+    let has_volume = || h.fake.lock().unwrap().volumes.contains_key("notes-data");
+    assert_eq!(put(512).await.0, StatusCode::OK);
+    let id = h.deploy("notes").await;
+    assert_eq!(h.wait_settled("notes", &id).await["status"], "running");
+
+    // Resizing: only up.
+    let (s, v) = h.post(&format!("{path}/resize"), json!({ "size_mib": 2048 })).await;
+    assert_eq!((s, v["size_mib"].as_u64()), (StatusCode::OK, Some(2048)), "{v}");
+    let (s, e) = h.post(&format!("{path}/resize"), json!({ "size_mib": 100 })).await;
+    assert_eq!((s, e["error"].as_str()), (StatusCode::CONFLICT, Some("volumes can only grow")));
+
+    // Its data can't go while the app uses it.
+    let (s, e) = h.delete(&format!("{path}?delete_data=true")).await;
+    assert_eq!(s, StatusCode::CONFLICT);
+    assert_eq!(e["hint"], "stop it first: ca stop notes");
+    assert!(has_volume());
+
+    // Removed, data kept: the next deploy has no disk; added again, it has the same one, and
+    // its real size, not the smaller one asked for.
+    assert_eq!(h.delete(path).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(h.delete(path).await.0, StatusCode::NOT_FOUND);
+    let id = h.deploy("notes").await;
+    assert_eq!(h.wait_settled("notes", &id).await["status"], "running");
+    assert!(h.fake.lock().unwrap().create_req(&id).volumes.is_empty());
+    assert!(has_volume());
+    assert_eq!(put(512).await.1["size_mib"], 2048);
+
+    // Deleting the project keeps it, deleting it with its data does not, also when the volume
+    // was not added again.
+    assert_eq!(h.delete("/projects/notes").await.0, StatusCode::NO_CONTENT);
+    assert!(has_volume());
+    h.create_hello("notes").await;
+    assert_eq!(h.delete("/projects/notes?delete_data=true").await.0, StatusCode::NO_CONTENT);
+    assert!(!has_volume());
+}
+
+#[tokio::test]
+async fn backups_are_made_restored_and_outlive_the_project() {
+    let Some(h) = harness_vm(1).await else { return };
+    // `shop-2`'s backups must never show up as `shop`'s.
+    for name in ["shop", "shop-2"] {
+        h.create(name, "python-fastapi-postgres").await;
+        let id = h.deploy(name).await;
+        assert_eq!(h.wait_settled(name, &id).await["status"], "running");
+    }
+    let path = "/projects/shop/backups";
+    assert_eq!(h.get(path).await, (StatusCode::OK, json!([])));
+    assert_eq!(h.post("/projects/shop-2/backups", json!({})).await.0, StatusCode::CREATED);
+
+    let (s, _) = h.call(reqwest::Method::PUT, "/projects/shop/volume", Some(json!({ "mount": "/data" }))).await;
+    assert_eq!(s, StatusCode::OK);
+    let (s, all) = h.post(path, json!({})).await;
+    assert_eq!(s, StatusCode::CREATED, "{all}");
+    let sources: Vec<&str> = all.as_array().unwrap().iter().map(|b| b["source"].as_str().unwrap()).collect();
+    assert_eq!(sources, ["volume", "postgres"]);
+    let (s, one) = h.post(path, json!({ "source": "postgres" })).await;
+    assert_eq!((s, one.as_array().unwrap().len()), (StatusCode::CREATED, 1));
+    assert_eq!((one[0]["volume"].as_str(), one[0]["reason"].as_str()), (Some("shop-postgres"), Some("manual")));
+    assert_eq!(h.post(path, json!({ "source": "mysql" })).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(h.post(path, json!({ "source": "email" })).await.0, StatusCode::BAD_REQUEST);
+
+    // Restore: the old data is backed up first, and a grown volume keeps its size.
+    let (s, v) = h.post("/projects/shop/services/postgres/resize", json!({ "size_mib": 4096 })).await;
+    assert_eq!((s, v["size_mib"].as_u64()), (StatusCode::OK, Some(4096)), "{v}");
+    let id = one[0]["id"].as_str().unwrap();
+    let (s, r) = h.post(&format!("{path}/{id}/restore"), json!({})).await;
+    assert_eq!(s, StatusCode::OK, "{r}");
+    assert_eq!((r["restarted_vm"].as_str(), r["previous"]["reason"].as_str()), (Some("shop-postgres"), Some("pre-restore")));
+    assert_eq!(h.get("/projects/shop/services/postgres").await.1["size_mib"], 4096);
+
+    // Another project's backup is not found through this one.
+    let other = h.get("/projects/shop-2/backups").await.1[0]["id"].as_str().unwrap().to_string();
+    assert_eq!(h.post(&format!("{path}/{other}/restore"), json!({})).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(h.delete(&format!("{path}/{other}")).await.0, StatusCode::NOT_FOUND);
+
+    // The project and its data are deleted; its backups are still there to list, restore, delete.
+    assert_eq!(h.delete("/projects/shop?delete_data=true").await.0, StatusCode::NO_CONTENT);
+    let (s, left) = h.get(path).await;
+    assert_eq!((s, left.as_array().unwrap().len()), (StatusCode::OK, 4));
+    assert!(!h.fake.lock().unwrap().volumes.contains_key("shop-postgres"));
+    assert_eq!(h.post(&format!("{path}/{id}/restore"), json!({})).await.0, StatusCode::OK);
+    h.create("shop", "python-fastapi-postgres").await;
+    let d = h.deploy("shop").await;
+    assert_eq!(h.wait_settled("shop", &d).await["status"], "running", "runs on the restored volume");
+    assert_eq!(h.delete("/projects/shop?delete_data=true").await.0, StatusCode::NO_CONTENT);
+    for b in left.as_array().unwrap() {
+        let id = b["id"].as_str().unwrap();
+        assert_eq!(h.delete(&format!("{path}/{id}")).await.0, StatusCode::NO_CONTENT);
+    }
+    assert_eq!(h.get(path).await.0, StatusCode::NOT_FOUND, "neither project nor backups");
+    assert_eq!(h.get("/projects/shop-2/backups").await.1.as_array().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn a_backup_is_made_every_day_and_old_ones_are_deleted() {
+    let Some(h) = harness_vm(1).await else { return };
+    h.create("shop", "python-fastapi-postgres").await;
+    let id = h.deploy("shop").await;
+    assert_eq!(h.wait_settled("shop", &id).await["status"], "running");
+    let st = &h.running.state;
+    let day = 86_400;
+    let none: (Vec<String>, Vec<String>) = Default::default();
+    assert_eq!(api::backups::run_due(st).await.unwrap(), none, "the volume is new");
+
+    h.fake.lock().unwrap().volumes.get_mut("shop-postgres").unwrap().created_at_unix -= 2 * day;
+    // Interval 0 (the default): nothing is made, although one would be due.
+    let mut off = st.clone();
+    let mut cfg = (*st.cfg).clone();
+    cfg.backup_interval = Duration::ZERO;
+    off.cfg = cfg.into();
+    assert_eq!(api::backups::run_due(&off).await.unwrap(), none);
+
+    let (made, _) = api::backups::run_due(st).await.unwrap();
+    assert_eq!(made, ["shop-postgres-1000"]);
+    assert_eq!(h.fake.lock().unwrap().backups[0].reason, "daily");
+    assert_eq!(api::backups::run_due(st).await.unwrap(), none, "once a day");
+
+    // A copy made by a restore is not the day's backup. And what is older than 7 days goes.
+    {
+        let mut f = h.fake.lock().unwrap();
+        f.backups[0].created_at_unix -= 8 * day;
+        f.add_backup("shop-postgres", "pre-restore");
+    }
+    let (made, deleted) = api::backups::run_due(st).await.unwrap();
+    assert_eq!((made.len(), deleted), (1, vec!["shop-postgres-1000".to_string()]));
 }

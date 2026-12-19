@@ -19,12 +19,24 @@
 //!   GET    /projects/{name}/services/{kind}
 //!   DELETE /projects/{name}/services/{kind}  ?delete_data=true; else the data is kept
 //!   GET    /projects/{name}/services/{kind}/logs   the database VM's console
+//!   POST   /projects/{name}/services/{kind}/resize  {size_mib}: grow its volume (restarts it)
+//!   GET    /projects/{name}/volume           the app's own persistent disk
+//!   PUT    /projects/{name}/volume           {mount, size_mib?}; the next deploy mounts it
+//!   DELETE /projects/{name}/volume           ?delete_data=true; else the data is kept
+//!   POST   /projects/{name}/volume/resize    {size_mib}
+//!   GET    /projects/{name}/backups          of its databases and its volume, newest first;
+//!                                            also works after the project was deleted
+//!   POST   /projects/{name}/backups          {source?: postgres|...|volume}: back up now
+//!   DELETE /projects/{name}/backups/{id}
+//!   POST   /projects/{name}/backups/{id}/restore   replaces the data (restarts the VM)
 //!   POST   /admin/reconcile                  compare DB with host agents now
 //!
 //! State lives in Postgres (`CA_DATABASE_URL`); migrations in `migrations/` run on start.
 //! Errors are `{"error", "code", "hint"}` (`proto::ErrorBody`, codes in `proto::error_code`).
 
 mod auth;
+pub mod appvolume;
+pub mod backups;
 pub mod config;
 pub mod db;
 pub mod dbvm;
@@ -104,5 +116,6 @@ pub async fn start(cfg: Config) -> Result<Running> {
 
     let mut tasks = jobs::spawn_workers(&state);
     tasks.push(reconcile::spawn_loop(&state));
+    tasks.extend(backups::spawn_loop(&state));
     Ok(Running { state, tasks })
 }

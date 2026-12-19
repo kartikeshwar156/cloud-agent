@@ -139,6 +139,51 @@ pub struct VolumeInfo {
     pub created_at_unix: u64,
 }
 
+/// `POST /volumes/{id}/resize`: volumes only grow. The VM using it is stopped meanwhile and
+/// then booted again.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ResizeVolumeRequest {
+    pub size_mib: u32,
+}
+
+/// `POST /backups` on the host agent: copy a volume now.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CreateBackupRequest {
+    pub volume: String,
+    /// `manual`, `daily` or `pre-restore`.
+    pub reason: String,
+}
+
+/// A copy of a volume, kept in the host's backup directory.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BackupInfo {
+    /// `<volume>-<unix millis>`
+    pub id: String,
+    pub volume: String,
+    /// `manual`, `daily`, or `pre-restore` (made just before a restore replaced the data).
+    pub reason: String,
+    /// Size of the volume.
+    pub size_mib: u32,
+    /// Disk space the copy really uses.
+    pub stored_bytes: u64,
+    /// How long the VM was paused for the copy; 0 if the volume was not in use.
+    pub paused_ms: u64,
+    pub created_at_unix: u64,
+    /// Filesystem UUID; a restored volume is mounted by it.
+    pub uuid: String,
+}
+
+/// `POST /backups/{id}/restore`
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RestoreResult {
+    pub restored: BackupInfo,
+    /// The data that was replaced, in case the restore was a mistake. None: the volume did not
+    /// exist any more.
+    pub previous: Option<BackupInfo>,
+    /// The VM that was stopped for it and is booted again.
+    pub restarted_vm: Option<String>,
+}
+
 fn default_vcpus() -> u8 {
     1
 }
@@ -204,6 +249,9 @@ pub struct ReadyResponse {
     pub exited: bool,
     /// How often systemd restarted the app (from the guest agent, when it answers).
     pub app_restarts: Option<u32>,
+    /// The app ran out of memory at least once since the VM booted.
+    #[serde(default)]
+    pub out_of_memory: bool,
     pub detail: String,
 }
 
@@ -219,8 +267,8 @@ pub struct VmInfo {
     pub guest_mac: String,
     pub port: Option<u16>,
     pub pid: Option<u32>,
-    /// `running`, `exited`, `paused`, or `restarting` (a durable VM that is down and will be
-    /// booted again).
+    /// `running`, `exited`, `paused`, `restarting` (a durable VM that is down and will be
+    /// booted again), or `stopped` (by `POST /vms/{id}/stop`; it keeps its disk and IP).
     pub state: String,
     pub work_dir: String,
     #[serde(default)]
@@ -266,6 +314,7 @@ pub struct DeployRequest {
     pub build_command: Option<String>,
     #[serde(default)]
     pub port: Option<u16>,
+    /// CPUs and memory of the app's VM. Kept for the project's later deploys.
     #[serde(default)]
     pub vcpus: Option<u8>,
     #[serde(default)]
@@ -301,6 +350,46 @@ pub struct ServiceInfo {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AddServiceRequest {
     pub kind: ServiceKind,
+}
+
+/// `PUT /projects/{name}/volume`: a persistent disk for the app, kept across deploys.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AppVolumeRequest {
+    /// Where the app sees it, e.g. `/data`.
+    pub mount: String,
+    #[serde(default = "default_volume_mib")]
+    pub size_mib: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AppVolumeInfo {
+    pub volume: String,
+    pub mount: String,
+    pub size_mib: u32,
+    pub host: String,
+    /// The app VM that has it mounted now. None: deploy to mount it.
+    pub attached_to: Option<String>,
+}
+
+/// `POST /projects/{name}/services/{kind}/resize` and `POST /projects/{name}/volume/resize`
+pub type ResizeRequest = ResizeVolumeRequest;
+
+/// `POST /projects/{name}/backups`
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ProjectBackupRequest {
+    /// A service kind (`postgres`, ...) or `volume` (the app's disk). None: everything.
+    #[serde(default)]
+    pub source: Option<String>,
+}
+
+/// A backup as the control plane shows it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProjectBackup {
+    /// The service kind it is a copy of, or `volume` for the app's disk.
+    pub source: String,
+    pub host: String,
+    #[serde(flatten)]
+    pub backup: BackupInfo,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -393,6 +482,14 @@ pub struct Deployment {
     pub error: Option<String>,
     /// Machine-readable reason, e.g. `build_failed`, `health_check_failed` (see `ErrorCode`).
     pub error_code: Option<String>,
+    /// A problem of a deployment that still runs, e.g. it ran out of memory and was restarted.
+    #[serde(default)]
+    pub warning: Option<String>,
+    /// Size of its VM.
+    #[serde(default)]
+    pub mem_mib: Option<u32>,
+    #[serde(default)]
+    pub vcpus: Option<u8>,
     /// Set when the deployment ran a build step.
     pub build: Option<BuildSummary>,
     pub host: Option<String>,
@@ -471,6 +568,8 @@ pub mod error_code {
     pub const BUILD_FAILED: &str = "build_failed";
     pub const BOOT_FAILED: &str = "boot_failed";
     pub const HEALTH_CHECK_FAILED: &str = "health_check_failed";
+    /// The app did not become healthy because it ran out of memory.
+    pub const OUT_OF_MEMORY: &str = "out_of_memory";
     pub const NO_CAPACITY: &str = "no_capacity";
     /// The runtime image the app needs is not installed on the host (an operator fix).
     pub const IMAGE_MISSING: &str = "image_missing";

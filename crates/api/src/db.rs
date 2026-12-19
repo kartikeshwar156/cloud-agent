@@ -35,7 +35,7 @@ struct ProjectRow {
 }
 
 const DEPLOYMENT_COLUMNS: &str = "id, project, kind, status, request, host, vm, internal_url, public_url, \
-     services, error, error_code, build, extract(epoch from created_at)::bigint AS created_at_unix, \
+     services, error, error_code, warning, mem_mib, vcpus, build, extract(epoch from created_at)::bigint AS created_at_unix, \
      extract(epoch from updated_at)::bigint AS updated_at_unix";
 
 #[derive(FromRow)]
@@ -52,6 +52,9 @@ pub struct DeploymentRow {
     pub services: Json<Vec<ServiceStatus>>,
     pub error: Option<String>,
     pub error_code: Option<String>,
+    pub warning: Option<String>,
+    pub mem_mib: Option<i32>,
+    pub vcpus: Option<i32>,
     pub build: Option<Json<BuildSummary>>,
     pub created_at_unix: i64,
     pub updated_at_unix: i64,
@@ -72,6 +75,9 @@ impl DeploymentRow {
             status,
             error: self.error,
             error_code: self.error_code,
+            warning: self.warning,
+            mem_mib: self.mem_mib.map(|m| m as u32),
+            vcpus: self.vcpus.map(|c| c as u8),
             build: self.build.map(|b| b.0),
             host: self.host,
             vm: self.vm.map(|v| v.0),
@@ -178,6 +184,27 @@ pub async fn update_manifest(db: &PgPool, name: &str, manifest: &Manifest) -> Re
         .execute(db)
         .await?;
     Ok(())
+}
+
+/// The size a user asked for, kept for the project's later deploys. None leaves a value as it is.
+pub async fn save_app_size(db: &PgPool, project: &str, mem_mib: Option<u32>, vcpus: Option<u8>) -> Result<()> {
+    sqlx::query("UPDATE projects SET mem_mib = COALESCE($2, mem_mib), vcpus = COALESCE($3, vcpus) WHERE name = $1")
+        .bind(project)
+        .bind(mem_mib.map(|m| m as i32))
+        .bind(vcpus.map(i32::from))
+        .execute(db)
+        .await?;
+    Ok(())
+}
+
+/// (memory in MiB, CPUs) saved by [`save_app_size`].
+pub async fn app_size(db: &PgPool, project: &str) -> Result<(Option<u32>, Option<u8>)> {
+    let row: Option<(Option<i32>, Option<i32>)> = sqlx::query_as("SELECT mem_mib, vcpus FROM projects WHERE name = $1")
+        .bind(project)
+        .fetch_optional(db)
+        .await?;
+    let (mem, vcpus) = row.unwrap_or_default();
+    Ok((mem.map(|m| m as u32), vcpus.map(|c| c as u8)))
 }
 
 pub async fn set_current_deployment(db: &PgPool, project: &str, id: Option<&str>) -> Result<()> {
@@ -359,6 +386,29 @@ pub async fn set_deployment_host(db: &PgPool, id: &str, host: &str) -> Result<()
         .execute(db)
         .await?;
     Ok(())
+}
+
+pub async fn set_deployment_size(db: &PgPool, id: &str, mem_mib: u32, vcpus: u8) -> Result<()> {
+    sqlx::query("UPDATE deployments SET mem_mib = $2, vcpus = $3, updated_at = now() WHERE id = $1")
+        .bind(id)
+        .bind(mem_mib as i32)
+        .bind(i32::from(vcpus))
+        .execute(db)
+        .await?;
+    Ok(())
+}
+
+/// Sets the warning of a running deployment that has none yet; returns whether it did.
+pub async fn warn_deployment(db: &PgPool, id: &str, warning: &str) -> Result<bool> {
+    let done = sqlx::query(
+        "UPDATE deployments SET warning = $2, updated_at = now()
+         WHERE id = $1 AND status = 'running' AND warning IS NULL",
+    )
+    .bind(id)
+    .bind(warning)
+    .execute(db)
+    .await?;
+    Ok(done.rows_affected() == 1)
 }
 
 pub async fn set_deployment_vm(
@@ -611,4 +661,66 @@ pub async fn delete_service(db: &PgPool, project: &str, kind: ServiceKind) -> Re
         .execute(db)
         .await?;
     Ok(())
+}
+
+pub async fn set_service_size(db: &PgPool, project: &str, kind: ServiceKind, size_mib: u32) -> Result<()> {
+    sqlx::query("UPDATE service_instances SET size_mib = $3, updated_at = now() WHERE project = $1 AND kind = $2")
+        .bind(project)
+        .bind(kind_str(kind))
+        .bind(size_mib as i32)
+        .execute(db)
+        .await?;
+    Ok(())
+}
+
+// ---------------------------------------------------------------- app volumes
+
+#[derive(Debug, Clone, FromRow)]
+pub struct AppVolumeRow {
+    pub project: String,
+    pub volume: String,
+    pub mount: String,
+    pub size_mib: i32,
+    pub host: String,
+}
+
+pub async fn get_app_volume(db: &PgPool, project: &str) -> Result<Option<AppVolumeRow>> {
+    Ok(sqlx::query_as("SELECT project, volume, mount, size_mib, host FROM app_volumes WHERE project = $1")
+        .bind(project)
+        .fetch_optional(db)
+        .await?)
+}
+
+pub async fn app_volumes(db: &PgPool) -> Result<Vec<AppVolumeRow>> {
+    Ok(sqlx::query_as("SELECT project, volume, mount, size_mib, host FROM app_volumes").fetch_all(db).await?)
+}
+
+pub async fn put_app_volume(db: &PgPool, v: &AppVolumeRow) -> Result<()> {
+    sqlx::query(
+        "INSERT INTO app_volumes (project, volume, mount, size_mib, host) VALUES ($1, $2, $3, $4, $5)
+         ON CONFLICT (project) DO UPDATE SET mount = EXCLUDED.mount, size_mib = EXCLUDED.size_mib, updated_at = now()",
+    )
+    .bind(&v.project)
+    .bind(&v.volume)
+    .bind(&v.mount)
+    .bind(v.size_mib)
+    .bind(&v.host)
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
+pub async fn set_app_volume_size(db: &PgPool, project: &str, size_mib: u32) -> Result<()> {
+    sqlx::query("UPDATE app_volumes SET size_mib = $2, updated_at = now() WHERE project = $1")
+        .bind(project)
+        .bind(size_mib as i32)
+        .execute(db)
+        .await?;
+    Ok(())
+}
+
+/// False: the project had none.
+pub async fn delete_app_volume(db: &PgPool, project: &str) -> Result<bool> {
+    let done = sqlx::query("DELETE FROM app_volumes WHERE project = $1").bind(project).execute(db).await?;
+    Ok(done.rows_affected() == 1)
 }
