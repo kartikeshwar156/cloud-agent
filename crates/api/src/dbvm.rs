@@ -265,6 +265,23 @@ pub async fn remove(st: &AppState, row: &ServiceRow, delete_data: bool) -> Resul
     Ok(())
 }
 
+/// Deletes the volume and password a database of `project` left behind when it was removed
+/// with its data kept. No service row points to them any more, so they are found by name, on
+/// every host. False: there was nothing to delete.
+pub async fn delete_kept_data(st: &AppState, project: &str, engine: &Engine) -> Result<bool> {
+    let hosts = st.scheduler.lock().await.hosts().to_vec();
+    let volume = engine.vm_id(project);
+    let mut found = false;
+    for host in hosts {
+        found |= hostagent::delete_volume(&st.http, &host.agent_url, &volume).await?;
+    }
+    found |= secrets::delete_scope(&st.db, &secret_scope(project, engine.kind)).await? > 0;
+    if found {
+        tracing::info!(project, %volume, "kept database data deleted");
+    }
+    Ok(found)
+}
+
 /// A service as the API shows it, with its VM's state from the host agent. Never the password.
 pub async fn info(st: &AppState, row: &ServiceRow) -> ServiceInfo {
     let engine = row.kind().and_then(services::vm::engine);

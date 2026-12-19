@@ -103,6 +103,12 @@ async fn delete_project(
     for row in db::list_services(&st.db, &name).await? {
         dbvm::remove(&st, &row, q.delete_data).await?;
     }
+    if q.delete_data {
+        // Also data kept by an earlier removal, which no service row points to.
+        for engine in &services::vm::ENGINES {
+            dbvm::delete_kept_data(&st, &name, engine).await?;
+        }
+    }
     db::delete_project(&st.db, &name).await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -297,7 +303,8 @@ async fn get_service(
 }
 
 /// Removes the service's VM. Its data (volume) and password are kept unless `delete_data=true`;
-/// a later deploy or `POST .../services` brings it back with the same data.
+/// a later deploy or `POST .../services` brings it back with the same data. With
+/// `delete_data=true` it also deletes data kept by an earlier removal.
 async fn remove_service(
     State(st): State<AppState>,
     Path((name, kind)): Path<(String, String)>,
@@ -307,7 +314,15 @@ async fn remove_service(
     if jobs::has_running(&st.db, &name).await? {
         return Err(AppError::new(StatusCode::CONFLICT, format!("a deploy of {name} is in progress; try again when it finishes")));
     }
-    let row = service_row(&st, &name, service_kind(&kind)?).await?;
+    let kind = service_kind(&kind)?;
+    if q.delete_data && db::get_service(&st.db, &name, kind).await?.is_none() {
+        if let Some(engine) = services::vm::engine(kind) {
+            if dbvm::delete_kept_data(&st, &name, &engine).await? {
+                return Ok(StatusCode::NO_CONTENT);
+            }
+        }
+    }
+    let row = service_row(&st, &name, kind).await?;
     dbvm::remove(&st, &row, q.delete_data).await?;
     Ok(StatusCode::NO_CONTENT)
 }

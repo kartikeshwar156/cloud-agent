@@ -993,19 +993,50 @@ async fn services_can_be_listed_added_and_removed_with_or_without_their_data() {
     assert_eq!(h.wait_settled("shop", &id3).await["status"], "running");
     assert_eq!(h.fake.lock().unwrap().create_req("shop-postgres").volumes[0].volume, "shop-postgres");
 
-    // With delete_data the volumes and passwords go too.
+    // With delete_data the volumes and passwords go too, also those of valkey, which was not
+    // added again and so has no service row.
     let (s, _) = h.delete("/projects/shop?delete_data=true").await;
     assert_eq!(s, StatusCode::NO_CONTENT);
     {
         let f = h.fake.lock().unwrap();
-        assert!(f.vms.is_empty() && f.volumes.contains_key("shop-valkey"), "valkey was not re-added, its volume stays");
-        assert!(!f.volumes.contains_key("shop-postgres"));
+        assert!(f.vms.is_empty(), "{:?}", f.vms.keys());
+        assert!(f.volumes.is_empty(), "{:?}", f.volumes.keys());
     }
-    let secrets: (i64,) = sqlx::query_as("SELECT count(*) FROM secrets WHERE scope = 'service:shop:postgres'")
-        .fetch_one(&h.running.state.db)
-        .await
-        .unwrap();
-    assert_eq!(secrets.0, 0);
+    assert_eq!(secret_count(&h).await, 0);
+}
+
+async fn secret_count(h: &Harness) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM secrets").fetch_one(&h.running.state.db).await.unwrap()
+}
+
+#[tokio::test]
+async fn data_kept_by_an_earlier_delete_can_still_be_deleted() {
+    let Some(h) = harness_vm(1).await else { return };
+    // Another project with a similar name, whose data must survive all of this.
+    for name in ["store", "store-2"] {
+        h.create(name, "node-express-pg").await;
+        let id = h.deploy(name).await;
+        assert_eq!(h.wait_settled(name, &id).await["status"], "running");
+    }
+    let volumes = || h.fake.lock().unwrap().volumes.keys().cloned().collect::<Vec<_>>();
+
+    // Delete keeping the data, create again without a deploy, delete with the data.
+    assert_eq!(h.delete("/projects/store").await.0, StatusCode::NO_CONTENT);
+    assert_eq!(volumes(), vec!["store-2-postgres", "store-postgres"]);
+    h.create("store", "node-express-pg").await;
+    assert_eq!(h.delete("/projects/store?delete_data=true").await.0, StatusCode::NO_CONTENT);
+    assert_eq!(volumes(), vec!["store-2-postgres"]);
+    assert_eq!(secret_count(&h).await, 1, "only store-2's password is left");
+
+    // The same for one service: removed with its data kept, then removed with its data.
+    let path = "/projects/store-2/services/postgres";
+    assert_eq!(h.delete(path).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(volumes(), vec!["store-2-postgres"]);
+    assert_eq!(h.delete(path).await.0, StatusCode::NOT_FOUND, "already removed");
+    assert_eq!(h.delete(&format!("{path}?delete_data=true")).await.0, StatusCode::NO_CONTENT);
+    assert!(volumes().is_empty());
+    assert_eq!(secret_count(&h).await, 0);
+    assert_eq!(h.delete(&format!("{path}?delete_data=true")).await.0, StatusCode::NOT_FOUND, "nothing left");
 }
 
 #[tokio::test]

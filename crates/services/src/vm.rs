@@ -57,6 +57,9 @@ pub const VALKEY: Engine = Engine {
     volume_mib: 512,
 };
 
+/// Every engine that runs in its own VM.
+pub const ENGINES: [Engine; 2] = [POSTGRES, VALKEY];
+
 /// The engine for a service kind, if it can run in its own VM yet. MySQL and FerretDB (Mongo)
 /// follow in Phase 2E/2F; storage, email and auth are not databases.
 pub fn engine(kind: ServiceKind) -> Option<Engine> {

@@ -1,1 +1,4 @@
-curl -s http://$APP_IP:8000/vector; echo
+vmssh root@172.16.5.2 'set -a; . /app/.cloud-agent.env; valkey-cli ping; valkey-cli --no-auth-warning -a "$CA_DB_PASSWORD" set greeting hello; valkey-cli --no-auth-warning -a "$CA_DB_PASSWORD" config get appendonly'
+
+vmssh root@72.16.5.2 'set -a; . /app/.cloud-agent.env; valkey-cli --no-auth-warning -a "$CA_DB_PASSWORD" get greeting'
+

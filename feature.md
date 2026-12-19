@@ -80,6 +80,8 @@ Virtualization
   2 s, and boots an exited VM again with exponential backoff (2 s doubling to 2 min).
 - Graceful shutdown: Ctrl-Alt-Del through the Firecracker API lets the guest's systemd stop
   the database cleanly; it is killed only after a 20 s grace period.
+- Process groups and signals: each Firecracker runs in its own process group, so a terminal's
+  Ctrl-C reaches only the host agent, which then stops every VM in order.
 
 Networking
 - TAP devices: a virtual network cable per VM (fc-tapN), one end in the VM, one on the host.
@@ -328,7 +330,14 @@ Examples
 - python-fastapi-postgres has /notes (rows) and /vector (pgvector) to check the data.
 - hello-python now also gets a Postgres VM, because its .env.example has DATABASE_URL.
 
-- 55 automated tests (17 control-plane).
+Fixes
+- Ctrl-C in the host agent's terminal killed the VMs at once (Firecracker was in the host
+  agent's process group); now Firecracker has its own group, the host agent stops VMs
+  cleanly on SIGINT/SIGTERM/SIGHUP, and stops leftover VMs of an earlier run on start.
+
+- Delete with --delete-data also removes volumes and passwords kept by an earlier delete.
+
+- 57 automated tests (18 control-plane).
 
 
 ------------------------------------------------------------------

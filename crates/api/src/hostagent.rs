@@ -91,15 +91,18 @@ pub async fn create_volume(http: &reqwest::Client, agent_url: &str, req: &Volume
     json(resp).await
 }
 
-/// Deletes a volume and its data. Succeeds if it is gone afterwards.
-pub async fn delete_volume(http: &reqwest::Client, agent_url: &str, id: &str) -> Result<()> {
+/// Deletes a volume and its data. Succeeds if it is gone afterwards; false: it did not exist.
+pub async fn delete_volume(http: &reqwest::Client, agent_url: &str, id: &str) -> Result<bool> {
     let resp = http
         .delete(format!("{agent_url}/volumes/{id}"))
         .send()
         .await
         .with_context(|| format!("calling the host agent at {agent_url}"))?;
-    if resp.status().is_success() || resp.status() == StatusCode::NOT_FOUND {
-        return Ok(());
+    if resp.status().is_success() {
+        return Ok(true);
+    }
+    if resp.status() == StatusCode::NOT_FOUND {
+        return Ok(false);
     }
     Err(agent_error(resp).await.context(format!("deleting volume {id}")))
 }

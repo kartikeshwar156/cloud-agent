@@ -45,6 +45,13 @@ async fn main() -> Result<()> {
     network::setup_host_networking(&cfg.protected_ports).await?;
 
     let state = state::AppState::new(cfg.clone());
+    // Before anything else: VMs an earlier host agent left running would hold their taps,
+    // IPs and volumes. Databases among them get the usual time to shut down cleanly.
+    for (pid, socket) in firecracker::find_orphans(&cfg.work_dir) {
+        tracing::warn!(pid, socket = %socket.display(), "stopping a VM left running by an earlier host agent");
+        let clean = firecracker::stop_orphan(pid, &socket, cfg.stop_grace).await;
+        tracing::info!(pid, clean, "stopped the leftover VM");
+    }
     state.clean_leftovers().await;
     let restored = state.restore_durable().await?;
     if restored > 0 {
@@ -57,13 +64,24 @@ async fn main() -> Result<()> {
     let listener = tokio::net::TcpListener::bind(&cfg.listen).await?;
     tracing::info!("listening on http://{}", cfg.listen);
     axum::serve(listener, app)
-        .with_graceful_shutdown(async {
-            let _ = tokio::signal::ctrl_c().await;
-            tracing::info!("shutting down, stopping all VMs");
-        })
+        .with_graceful_shutdown(shutdown_signal())
         .await?;
 
     supervisor.abort();
     state.shutdown_all().await;
     Ok(())
+}
+
+/// Ctrl-C (SIGINT), SIGTERM (`kill`, systemd) or SIGHUP (terminal closed): all stop the VMs
+/// cleanly. Firecracker runs in its own process group, so these reach only the host agent.
+async fn shutdown_signal() {
+    use tokio::signal::unix::{signal, SignalKind};
+    let mut term = signal(SignalKind::terminate()).expect("SIGTERM handler");
+    let mut hup = signal(SignalKind::hangup()).expect("SIGHUP handler");
+    let name = tokio::select! {
+        _ = tokio::signal::ctrl_c() => "SIGINT",
+        _ = term.recv() => "SIGTERM",
+        _ = hup.recv() => "SIGHUP",
+    };
+    tracing::info!(signal = name, "shutting down, stopping all VMs");
 }

@@ -10,4 +10,4 @@ mod vm;
 
 pub use client::Client;
 pub use models::*;
-pub use vm::{spawn_and_boot, NetSpec, RunningVm, VmSpec, DEFAULT_BOOT_ARGS};
+pub use vm::{find_orphans, spawn_and_boot, stop_orphan, NetSpec, RunningVm, VmSpec, DEFAULT_BOOT_ARGS};

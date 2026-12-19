@@ -115,10 +115,22 @@ impl RunningVm {
                 .client
                 .put("/actions", &InstanceAction { action_type: ActionType::SendCtrlAltDel })
                 .await;
-            if asked.is_ok() && self.wait_exit(grace).await {
-                return Ok(());
+            match asked {
+                Err(e) if self.has_exited() => {
+                    tracing::warn!(work_dir = %self.work_dir.display(), error = %format!("{e:#}"), "firecracker had already exited; the guest was not shut down cleanly");
+                    return Ok(());
+                }
+                Err(e) => {
+                    tracing::warn!(work_dir = %self.work_dir.display(), error = %format!("{e:#}"), "could not ask the guest to shut down; killing it");
+                }
+                Ok(()) if self.wait_exit(grace).await => {
+                    tracing::info!(work_dir = %self.work_dir.display(), "guest shut down cleanly");
+                    return Ok(());
+                }
+                Ok(()) => {
+                    tracing::warn!(work_dir = %self.work_dir.display(), grace_secs = grace.as_secs(), "guest did not shut down in time; killing it");
+                }
             }
-            tracing::warn!(work_dir = %self.work_dir.display(), "guest did not shut down in time; killing it");
         }
         self.shutdown().await
     }
@@ -141,6 +153,10 @@ pub async fn spawn_and_boot(spec: &VmSpec) -> Result<RunningVm> {
         .stdin(Stdio::null())
         .stdout(Stdio::from(console))
         .stderr(Stdio::from(console_err))
+        // Its own process group: Ctrl-C in the host agent's terminal goes to the whole
+        // foreground group, and must reach only the host agent, which then stops each VM
+        // cleanly (databases get time to flush). Orphans are handled by `find_orphans`.
+        .process_group(0)
         .kill_on_drop(true)
         .spawn()
         .with_context(|| format!("starting {}", spec.firecracker_bin.display()))?;
@@ -241,4 +257,77 @@ async fn wait_for_socket(socket: &Path, timeout: Duration) -> Result<()> {
 
 fn path_str(p: &Path) -> String {
     p.to_string_lossy().into_owned()
+}
+
+/// Firecracker processes whose API socket is under `root`, left running by an earlier host
+/// agent that ended without stopping them (killed, or crashed): (pid, socket).
+pub fn find_orphans(root: &Path) -> Vec<(u32, PathBuf)> {
+    let Ok(entries) = std::fs::read_dir("/proc") else { return Vec::new() };
+    let me = std::process::id();
+    let mut found = Vec::new();
+    for e in entries.flatten() {
+        let Some(pid) = e.file_name().to_str().and_then(|n| n.parse::<u32>().ok()) else { continue };
+        if pid == me {
+            continue;
+        }
+        if let Some(socket) = api_socket_of(pid).filter(|s| s.starts_with(root)) {
+            found.push((pid, socket));
+        }
+    }
+    found
+}
+
+/// The `--api-sock` argument of a running Firecracker process.
+fn api_socket_of(pid: u32) -> Option<PathBuf> {
+    let cmdline = std::fs::read(format!("/proc/{pid}/cmdline")).ok()?;
+    api_socket_in(&cmdline)
+}
+
+fn api_socket_in(cmdline: &[u8]) -> Option<PathBuf> {
+    let args: Vec<&[u8]> = cmdline.split(|b| *b == 0).collect();
+    let exe = Path::new(std::str::from_utf8(args.first()?).ok()?);
+    if !exe.file_name()?.to_str()?.starts_with("firecracker") {
+        return None;
+    }
+    let i = args.iter().position(|a| *a == b"--api-sock")?;
+    Some(PathBuf::from(std::str::from_utf8(args.get(i + 1)?).ok()?))
+}
+
+/// Stops an orphan the way [`RunningVm::stop`] stops a VM: Ctrl-Alt-Del, up to `grace` to
+/// exit, then SIGKILL. True if the guest shut down by itself.
+pub async fn stop_orphan(pid: u32, socket: &Path, grace: Duration) -> bool {
+    let same = || api_socket_of(pid).as_deref() == Some(socket);
+    let asked = Client::new(socket)
+        .put("/actions", &InstanceAction { action_type: ActionType::SendCtrlAltDel })
+        .await
+        .is_ok();
+    if asked {
+        let deadline = Instant::now() + grace;
+        while Instant::now() < deadline {
+            if !same() {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    }
+    if same() {
+        let _ = Command::new("kill").args(["-KILL", &pid.to_string()]).status().await;
+    }
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_api_socket_is_read_from_a_firecracker_command_line() {
+        let cmd = b"/home/u/fc/firecracker\0--api-sock\0/var/lib/cloud-agent/vms/shop-postgres/firecracker.sock\0";
+        assert_eq!(
+            api_socket_in(cmd),
+            Some(PathBuf::from("/var/lib/cloud-agent/vms/shop-postgres/firecracker.sock"))
+        );
+        assert_eq!(api_socket_in(b"/usr/bin/curl\0--api-sock\0/x\0"), None, "not firecracker");
+        assert_eq!(api_socket_in(b"/usr/bin/firecracker\0--version\0"), None);
+    }
 }

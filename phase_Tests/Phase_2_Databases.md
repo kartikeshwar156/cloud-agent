@@ -66,7 +66,7 @@ New or changed tests:
 
 | Suite | Tests | Covers |
 |---|---|---|
-| `api` → `tests/control_plane.rs` | 17 (5 new) | a database VM per project with a stable `DATABASE_URL` and a link; two projects get separate databases and links; reconcile repairs a missing database VM on its volume and IP; services API (list, add redis, logs, remove with/without data, delete project with/without data, secrets deleted); a missing `postgres18` image or a database that never gets ready fails the deploy |
+| `api` → `tests/control_plane.rs` | 18 (6 new) | a database VM per project with a stable `DATABASE_URL` and a link; two projects get separate databases and links; reconcile repairs a missing database VM on its volume and IP; services API (list, add redis, logs, remove with/without data, delete project with/without data, secrets deleted); a missing `postgres18` image or a database that never gets ready fails the deploy |
 | `api` (unit) | 2 | secrets: encrypt/decrypt, the wrong scope or key fails |
 | `hostagent` | 6 (3 new) | saved specs round-trip; the network index and volumes are reserved; restart backoff |
 | `network` | 3 (1 new) | the link rule allows one port from one tap to another, NEW connections only |
@@ -265,13 +265,20 @@ same volume.
 
 ## 9. The data survives a host agent restart
 
+**Re-run this check after the fix (2026-12-19).** Ctrl-C used to kill the database VM at once (see
+"Fixed during testing" at the end). The fix is in the host agent, so the host agent you stop must
+already run the new code. First restart it once (Ctrl-C, `./scripts/dev-hostagent.sh`); that
+restart may still say `interrupted` in the console. Then do the check:
+
 Ctrl-C terminal 1 (the host agent). Watch what it prints, then start it again:
 
 ```bash
 ./scripts/dev-hostagent.sh
 ```
 
-- [x] On Ctrl-C: `shutting down, stopping all VMs`. Stopping takes a few seconds: the database VM gets up to 20 s to shut down cleanly.
+- [x] On Ctrl-C: `shutting down, stopping all VMs signal="SIGINT"`. Stopping takes a few seconds: the database VM gets up to 20 s to shut down cleanly.
+- [x] Then `guest shut down cleanly work_dir=…/shop-postgres`, a few seconds after the Ctrl-C. Not
+  `firecracker had already exited` or `guest did not shut down in time`.
 - [x] On start: `booting durable VMs (databases) again vms=1`, then `durable VM booted again id=shop-postgres`.
 - [x] `sudo ls /var/lib/cloud-agent/specs/` still has `shop-postgres.json`.
 
@@ -279,15 +286,18 @@ The app VM is gone (app VMs are not durable). Within 30 s, reconcile marks its d
 lost. Then redeploy:
 
 ```bash
-ca status shop | grep -E '"status"|error'
+ca deployments shop | grep -m2 -E '"status"|"error_code"'
 ca deploy shop
 curl -s http://APP_IP:8000/notes; echo
 ca services shop logs postgres --lines 60 | grep -i "database system"
 ```
 
-- [ ] Before the redeploy, `ca status` showed `"status": "failed"` with `"error_code": "vm_lost"`.
-- [ ] After the redeploy, both notes are there, and `ca services shop` shows the same address as before.
-- [ ] The console has `database system was shut down at …` (a **clean** shutdown, no recovery), then `ready to accept connections`.
+- [x] Before the redeploy, the newest deployment is `"status": "failed"` with `"error_code": "vm_lost"`.
+  (`ca status shop` shows `"deployment": null` here: it shows only a deployment that is serving,
+  and none is.)
+- [x] After the redeploy, both notes are there, and `ca services shop` shows the same address as before.
+- [x] The console has `database system was shut down at …` (a **clean** shutdown, no recovery), then `ready to accept connections`.
+  `database system was interrupted` here means the VM was killed: check the Ctrl-C lines above.
 
 **Proves:** Ctrl-C stops the database cleanly (SendCtrlAltDel, then the start script sends Postgres
 a fast shutdown), and the host agent brings the database back on start, before anything else can
@@ -304,8 +314,8 @@ ca deploy shop
 curl -s http://APP_IP:8000/notes; echo
 ```
 
-- [ ] Terminal 1 logs `booting durable VMs (databases) again vms=1`.
-- [ ] Both notes are there after the redeploy.
+- [x] Terminal 1 logs `booting durable VMs (databases) again vms=1`.
+- [x] Both notes are there after the redeploy.
 
 **Proves:** volumes and specs are files in `/var/lib/cloud-agent/`, so they survive a reboot.
 Nothing starts the host agent itself yet (no systemd unit); you start it as before.
@@ -323,7 +333,7 @@ ca services store
 ca services shop
 ```
 
-- [ ] `store` gets its own `store-postgres` VM, with a different address and `app_store`.
+- [x] `store` gets its own `store-postgres` VM, with a different address and `app_store`.
 
 From inside `store`'s app VM, try both databases. `STORE_APP_IP` is store's internal_url host;
 `SHOP_DB` and `STORE_DB` are the two database addresses:
@@ -334,9 +344,9 @@ curl -s http://STORE_APP_IP:3000/; echo
 sudo iptables -S CA-LINKS
 ```
 
-- [ ] `STORE_DB: open`, `SHOP_DB: blocked`.
-- [ ] Store's `curl` returns `PostgreSQL 18.x …`.
-- [ ] `CA-LINKS` has exactly one rule per app → database, for example
+- [x] `STORE_DB: open`, `SHOP_DB: blocked`.
+- [x] Store's `curl` returns `PostgreSQL 18.x …`.
+- [x] `CA-LINKS` has exactly one rule per app → database, for example
   `-A CA-LINKS -i fc-tap5 -o fc-tap3 -p tcp -m tcp --dport 5432 -m conntrack --ctstate NEW -j ACCEPT`.
 
 **Proves:** a link opens one port from one VM to one other VM. Even if a project's password
@@ -352,7 +362,7 @@ Add a Valkey VM to `shop` (the analyzer did not detect one):
 ca services shop add redis
 ```
 
-- [ ] It prints the service with `"vm": "shop-valkey"`, `"image": "valkey9"`, `"requested": true`,
+- [x] It prints the service with `"vm": "shop-valkey"`, `"image": "valkey9"`, `"requested": true`,
   `"ready": true`, `"connection": "redis://:****@172.16.N.2:6379/0"`.
 
 Write a key inside the Valkey VM. The start script's env file has the password:
@@ -361,8 +371,8 @@ Write a key inside the Valkey VM. The start script's env file has the password:
 vmssh root@VALKEY_IP 'set -a; . /app/.cloud-agent.env; valkey-cli ping; valkey-cli --no-auth-warning -a "$CA_DB_PASSWORD" set greeting hello; valkey-cli --no-auth-warning -a "$CA_DB_PASSWORD" config get appendonly'
 ```
 
-- [ ] The first `ping` (no password) answers `NOAUTH Authentication required`.
-- [ ] `set` answers `OK`; `appendonly` is `yes` (the data is written to the volume).
+- [x] The first `ping` (no password) answers `NOAUTH Authentication required`.
+- [x] `set` answers `OK`; `appendonly` is `yes` (the data is written to the volume).
 
 The next deploy gives the app `REDIS_URL` and a second link:
 
@@ -372,8 +382,8 @@ ca deployments shop | grep -m1 -A3 '"kind": "redis"'
 sudo iptables -S CA-LINKS | grep 6379
 ```
 
-- [ ] The redis service's detail says `injected REDIS_HOST, REDIS_PASSWORD, REDIS_PORT, REDIS_URL, VALKEY_URL`.
-- [ ] A link rule with `--dport 6379` for shop's new app tap.
+- [x] The redis service's detail says `injected REDIS_HOST, REDIS_PASSWORD, REDIS_PORT, REDIS_URL, VALKEY_URL`.
+- [x] A link rule with `--dport 6379` for shop's new app tap.
 
 Remove it without `--delete-data`, add it again, and check that the key is still there:
 
@@ -384,8 +394,8 @@ ca services shop add redis
 vmssh root@VALKEY_IP 'set -a; . /app/.cloud-agent.env; valkey-cli --no-auth-warning -a "$CA_DB_PASSWORD" get greeting'
 ```
 
-- [ ] `remove` prints `redis of shop: removed, data kept`; `shop-valkey.ext4` is still in `volumes/`.
-- [ ] After `add`, `get greeting` returns `hello`. It has the same password and the same data.
+- [x] `remove` prints `redis of shop: removed, data kept`; `shop-valkey.ext4` is still in `volumes/`.
+- [x] After `add`, `get greeting` returns `hello`. It has the same password and the same data.
 
 ---
 
@@ -400,12 +410,12 @@ ca services shop show mysql; echo "exit=$?"
 ca services shop remove postgres --delete-data; echo "exit=$?"
 ```
 
-- [ ] `show` prints one service; `logs --lines 5` prints the last 5 console lines.
-- [ ] `--format json` prints one JSON array.
-- [ ] `nosql`: `error: unknown service kind "nosql"; use postgres, redis, …`, `exit=2` (the request must change).
-- [ ] `mysql`: `error: shop has no mysql service`, `exit=1`.
-- [ ] `ca services shop show valkey` works too (`valkey` is another name for `redis`).
-- [ ] `--delete-data` without `--confirm` is refused by the CLI (`exit=2`) and nothing is deleted.
+- [x] `show` prints one service; `logs --lines 5` prints the last 5 console lines.
+- [x] `--format json` prints one JSON array.
+- [x] `nosql`: `error: unknown service kind "nosql"; use postgres, redis, …`, `exit=2` (the request must change).
+- [x] `mysql`: `error: shop has no mysql service`, `exit=1`.
+- [x] `ca services shop show valkey` works too (`valkey` is another name for `redis`).
+- [x] `--delete-data` without `--confirm` is refused by the CLI (`exit=2`) and nothing is deleted.
 
 ---
 
@@ -416,8 +426,8 @@ connection (`/mcp` → reconnect, or a new session). Ask Claude Code:
 
 > List the services of the shop project, then show me the last 20 lines of its postgres console.
 
-- [ ] It calls `list_services` and then `service_logs` (name `shop`, kind `postgres`).
-- [ ] The answer has the address and the masked connection URL. No password appears anywhere.
+- [X] It calls `list_services` and then `service_logs` (name `shop`, kind `postgres`).
+- [X] The answer has the address and the masked connection URL. No password appears anywhere.
 
 ---
 
@@ -432,12 +442,12 @@ sudo iptables -S CA-LINKS | grep 5432          # shop's link is gone
 curl -s -X POST localhost:8080/admin/reconcile; echo
 ```
 
-- [ ] The report has `"repaired": ["shop-postgres"]` (if the periodic reconcile ran first, it
+- [x] The report has `"repaired": ["shop-postgres"]` (if the periodic reconcile ran first, it
   is in terminal 2's log: `database VM was missing; created it again on its volume`).
-- [ ] `ca services shop` shows the same address as before.
-- [ ] Terminal 1 logs `link restored … target=shop-postgres`, and `iptables -S CA-LINKS` has
+- [x] `ca services shop` shows the same address as before.
+- [x] Terminal 1 logs `link restored … target=shop-postgres`, and `iptables -S CA-LINKS` has
   shop's 5432 rule again.
-- [ ] `curl -s http://APP_IP:8000/notes` returns the notes. The app was not redeployed.
+- [x] `curl -s http://APP_IP:8000/notes` returns the notes. The app was not redeployed.
 
 **Proves:** the database comes back on its old IP and volume, and the host agent restores the
 links that running apps had to it.
@@ -452,8 +462,8 @@ sudo ls /var/lib/cloud-agent/volumes/
 db -c "select scope, name, length(ciphertext) from secrets order by scope"
 ```
 
-- [ ] `deleted store (database data kept)`; the `store` VMs are gone (`ca vms`).
-- [ ] `store-postgres.ext4` is still in `volumes/`, and `secrets` still has `service:store:postgres`.
+- [x] `deleted store (database data kept)`; the `store` VMs are gone (`ca vms`).
+- [x] `store-postgres.ext4` is still in `volumes/`, and `secrets` still has `service:store:postgres`.
   The value is encrypted: there is only a length, no readable password.
 
 ```bash
@@ -463,12 +473,20 @@ sudo ls /var/lib/cloud-agent/volumes/ /var/lib/cloud-agent/specs/
 db -c "select scope from secrets"
 ```
 
-- [ ] Without `--confirm`, the CLI refuses (`exit=2`).
-- [ ] `shop` is deleted with its data: no `shop-*` files in `volumes/` or `specs/`, and no
+- [x] Without `--confirm`, the CLI refuses (`exit=2`).
+- [x] `shop` is deleted with its data: no `shop-*` files in `volumes/` or `specs/`, and no
   `service:shop:*` secrets.
 
-`store`'s volume and secret remain from the first delete (its project is gone). To remove them too:
-`ca create store examples/node-express-pg && ca delete store --delete-data --confirm`.
+`store`'s volume and secret remain from the first delete (its project is gone). Remove them too
+(no deploy needed; restart terminal 2 first if it runs code from before this fix):
+
+```bash
+ca create store examples/node-express-pg && ca delete store --delete-data --confirm
+sudo ls /var/lib/cloud-agent/volumes/
+db -c "select scope from secrets"
+```
+
+- [x] No `store-*` files in `volumes/`, and no `service:store:*` secrets.
 
 ---
 
@@ -480,6 +498,32 @@ sudo ls /var/lib/cloud-agent/volumes/ /var/lib/cloud-agent/specs/
 ```
 
 The images stay in `/var/lib/cloud-agent/images/`.
+
+---
+
+## Fixed during testing
+
+- **Ctrl-C killed the database VMs instead of stopping them** (found in check 9, 2026-12-19). The
+  terminal sends Ctrl-C (SIGINT) to every process in its foreground process group. The host
+  agent started Firecracker in its own group, so each Firecracker got the SIGINT and exited
+  at once, before the host agent could ask the guest to shut down. The log said
+  `guest did not shut down in time` 43 ms after the Ctrl-C. Fixed:
+  - Firecracker now runs in its own process group (`process_group(0)`), so only the host agent
+    gets the Ctrl-C;
+  - the host agent also stops the VMs cleanly on SIGTERM and SIGHUP (terminal closed);
+  - on start, it finds Firecracker processes an earlier host agent left running (by their
+    `--api-sock` under `/var/lib/cloud-agent/vms`) and stops them, cleanly first. Terminal 1 then
+    logs `stopping a VM left running by an earlier host agent`. Expect this once for the old
+    `net-1` VM from Phase 1.5 check 3b, still running since then;
+  - the stop log now says which case happened: `guest shut down cleanly`,
+    `firecracker had already exited …`, or `did not shut down in time`.
+- **`--delete-data` left kept data behind** (found in check 16, 2026-12-19). It deleted only the
+  databases recorded for the project. After `ca delete store` (data kept) and `ca create store`,
+  nothing is recorded until a deploy, so the old volume and password stayed while the CLI said
+  `database data deleted`. Now `ca delete` and `ca services NAME remove KIND` with
+  `--delete-data --confirm` also find kept data by the project's name.
+- **Check 9 used `ca status` to find the lost deployment**, but `ca status` shows only a serving
+  deployment. Now it uses `ca deployments`.
 
 ---
 
