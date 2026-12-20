@@ -603,6 +603,92 @@ pub async fn record_vm_service(db: &PgPool, project: &str, kind: ServiceKind, v:
     Ok(())
 }
 
+/// A project's bucket (kind `object_storage`). No `vm_id`: the VM is shared.
+pub struct BucketService<'a> {
+    pub host: &'a str,
+    pub ip: &'a str,
+    pub port: u16,
+    pub limit_mib: Option<u32>,
+    pub image: &'a str,
+    /// Empty: keep the recorded ones.
+    pub env_names: &'a [String],
+    pub secret_ref: &'a str,
+    pub ready: bool,
+    pub detail: &'a str,
+}
+
+pub async fn record_bucket_service(db: &PgPool, project: &str, b: &BucketService<'_>) -> Result<()> {
+    sqlx::query(
+        "INSERT INTO service_instances
+           (project, kind, mode, status, detail, host, ip, port, size_mib, image, env_names, secret_ref)
+         VALUES ($1, 'object_storage', 'bucket', $2, $3, $4, $5, $6, $7, $8, $9, $10)
+         ON CONFLICT (project, kind) DO UPDATE
+         SET mode = 'bucket', status = EXCLUDED.status, detail = EXCLUDED.detail, host = EXCLUDED.host,
+             ip = EXCLUDED.ip, port = EXCLUDED.port, size_mib = EXCLUDED.size_mib, image = EXCLUDED.image,
+             env_names = CASE WHEN EXCLUDED.env_names = '[]'::jsonb THEN service_instances.env_names
+                              ELSE EXCLUDED.env_names END,
+             secret_ref = EXCLUDED.secret_ref, updated_at = now()",
+    )
+    .bind(project)
+    .bind(if b.ready { "ready" } else { "pending" })
+    .bind(b.detail)
+    .bind(b.host)
+    .bind(b.ip)
+    .bind(i32::from(b.port))
+    .bind(b.limit_mib.map(|s| s as i32))
+    .bind(b.image)
+    .bind(Json(b.env_names))
+    .bind(b.secret_ref)
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
+/// How many projects have a bucket in use on `host`.
+pub async fn bucket_count(db: &PgPool, host: &str) -> Result<i64> {
+    Ok(sqlx::query_scalar("SELECT count(*) FROM service_instances WHERE mode = 'bucket' AND host = $1")
+        .bind(host)
+        .fetch_one(db)
+        .await?)
+}
+
+/// A host's shared storage VM.
+#[derive(Debug, Clone, FromRow)]
+pub struct StorageNode {
+    pub host: String,
+    pub vm_id: String,
+    pub net_index: i32,
+}
+
+pub async fn get_storage_node(db: &PgPool, host: &str) -> Result<Option<StorageNode>> {
+    Ok(sqlx::query_as("SELECT host, vm_id, net_index FROM storage_nodes WHERE host = $1")
+        .bind(host)
+        .fetch_optional(db)
+        .await?)
+}
+
+pub async fn record_storage_node(db: &PgPool, host: &str, vm: &VmInfo, size_mib: u32) -> Result<()> {
+    sqlx::query(
+        "INSERT INTO storage_nodes (host, vm_id, ip, net_index, size_mib) VALUES ($1, $2, $3, $4, $5)
+         ON CONFLICT (host) DO UPDATE
+         SET vm_id = EXCLUDED.vm_id, ip = EXCLUDED.ip, net_index = EXCLUDED.net_index,
+             size_mib = EXCLUDED.size_mib, updated_at = now()",
+    )
+    .bind(host)
+    .bind(&vm.id)
+    .bind(&vm.guest_ip)
+    .bind(i32::from(vm.index))
+    .bind(size_mib as i32)
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
+pub async fn delete_storage_node(db: &PgPool, host: &str) -> Result<()> {
+    sqlx::query("DELETE FROM storage_nodes WHERE host = $1").bind(host).execute(db).await?;
+    Ok(())
+}
+
 pub async fn set_service_status(db: &PgPool, project: &str, kind: ServiceKind, ready: bool, detail: &str) -> Result<()> {
     sqlx::query(
         "UPDATE service_instances SET status = $3, detail = $4, updated_at = now() WHERE project = $1 AND kind = $2",

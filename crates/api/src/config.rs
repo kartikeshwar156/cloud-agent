@@ -35,12 +35,36 @@ pub struct Config {
     /// Backups older than this are deleted, but never a volume's newest one. 0: keep them all.
     /// Env `CA_BACKUP_KEEP_DAYS` (7).
     pub backup_keep_days: u64,
+    pub storage: StorageConfig,
     /// The largest app VM a user may ask for. Env `CA_MAX_APP_MEM_MIB` (4096), `CA_MAX_APP_VCPUS` (4).
     pub max_app_mem_mib: u32,
     pub max_app_vcpus: u8,
     /// Encrypts stored secrets (database passwords). Env `CA_SECRET_KEY` (64 hex chars), else
     /// the file `CA_SECRET_KEY_FILE` (default `~/.config/cloud-agent/secret.key`, created once).
     pub secret_key: SecretKey,
+}
+
+/// The shared storage VM and the projects' buckets in it.
+#[derive(Debug, Clone)]
+pub struct StorageConfig {
+    /// Size limit of a new bucket. Env `CA_STORAGE_LIMIT_MIB` (1024).
+    pub limit_mib: u32,
+    /// Size of the storage VM's volume, also the largest limit a bucket can get. Raising it
+    /// grows the volume at the next deploy that uses it. Env `CA_STORAGE_VOLUME_MIB` (20480).
+    pub volume_mib: u32,
+    /// Where browsers reach the storage, e.g. `https://files.example.com`. Unset: the storage
+    /// VM's own address, which works on this machine only. Env `CA_STORAGE_PUBLIC_URL`.
+    pub public_url: Option<String>,
+    /// Ports of the storage VM; only tests change them.
+    pub s3_port: u16,
+    pub admin_port: u16,
+}
+
+impl Default for StorageConfig {
+    fn default() -> Self {
+        use services::storage::{ADMIN_PORT, GARAGE};
+        Self { limit_mib: 1024, volume_mib: GARAGE.volume_mib, public_url: None, s3_port: GARAGE.port, admin_port: ADMIN_PORT }
+    }
 }
 
 impl Config {
@@ -79,6 +103,16 @@ impl Config {
             service_timeout: Duration::from_secs(num("CA_SERVICE_TIMEOUT_SECS", 120)?.max(1)),
             backup_interval: Duration::from_secs(num("CA_BACKUP_INTERVAL_SECS", 0)?),
             backup_keep_days: num("CA_BACKUP_KEEP_DAYS", 7)?,
+            storage: {
+                let d = StorageConfig::default();
+                let volume_mib = num("CA_STORAGE_VOLUME_MIB", d.volume_mib.into())?.clamp(1024, 1024 * 1024) as u32;
+                StorageConfig {
+                    limit_mib: num("CA_STORAGE_LIMIT_MIB", d.limit_mib.into())?.clamp(1, volume_mib.into()) as u32,
+                    volume_mib,
+                    public_url: var("CA_STORAGE_PUBLIC_URL").map(|u| u.trim_end_matches('/').to_string()),
+                    ..d
+                }
+            },
             max_app_mem_mib: num("CA_MAX_APP_MEM_MIB", 4096)?.clamp(128, 1024 * 1024) as u32,
             // Firecracker allows at most 32.
             max_app_vcpus: num("CA_MAX_APP_VCPUS", 4)?.clamp(1, 32) as u8,

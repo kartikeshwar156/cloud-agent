@@ -140,7 +140,7 @@ async fn create_vm(
     }
 
     let volumes: Vec<String> = req.volumes.iter().map(|m| m.volume.clone()).collect();
-    st.wait_for_volumes(&volumes).await;
+    st.wait_until_free(&req.id, &volumes).await;
     let index = reserve(&st, &req.id, req.index, &volumes).await?;
     // In its own task: if the caller disconnects, the boot still finishes and the network
     // slot is released or handed to the VM, never leaked.

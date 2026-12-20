@@ -108,6 +108,19 @@ pub struct Inner {
     pub parked: HashMap<String, ParkedVm>,
     /// VMs being stopped, started, or paused for a backup: hands off until that is done.
     pub busy: HashSet<String>,
+    /// VMs being removed: shutting down, or their tap, work dir and saved spec are being
+    /// deleted. Also in `busy`. Until that is done their id, index and volumes stay taken, so a
+    /// new VM with the same id can't get a tap and work dir that are about to be deleted.
+    pub removing: HashSet<String>,
+}
+
+/// A VM taken off the lists by [`AppState::begin_removal`] that still has to be cleaned up.
+struct Removal {
+    info: VmInfo,
+    /// None: it was not running.
+    entry: Option<VmEntry>,
+    /// Its own links, and other VMs' links to it.
+    links: Vec<ActiveLink>,
 }
 
 impl Inner {
@@ -116,6 +129,7 @@ impl Inner {
             || self.down.contains_key(id)
             || self.parked.contains_key(id)
             || self.booting.contains(id)
+            || self.removing.contains(id)
     }
 
     fn park(&mut self, e: &VmEntry) {
@@ -425,39 +439,55 @@ impl AppState {
 
     /// Removes a VM (running or down): its links (also other VMs' links to it), the VM (a
     /// durable one gets [`Config::stop_grace`] to shut down), its tap, work dir and saved spec.
-    /// Its volumes are kept. Err(true): no such VM; Err(false): it is booting right now.
+    /// Its volumes are kept. Only then can its id, index and volumes be used again.
+    /// Err(true): no such VM; Err(false): it is booting right now.
     pub async fn remove_vm(&self, id: &str) -> std::result::Result<(), bool> {
-        let (info, entry, mut links) = {
-            let mut inner = self.lock_idle(id).await;
-            if inner.booting.contains(id) {
-                return Err(false);
-            }
-            let (info, entry) = if let Some(e) = inner.vms.remove(id) {
-                (e.info.clone(), Some(e))
-            } else if let Some(d) = inner.down.remove(id) {
-                (d.info, None)
-            } else if let Some(p) = inner.parked.remove(id) {
-                (p.info, None)
-            } else {
-                return Err(true);
-            };
-            inner.free(id, info.index);
-            // Other VMs' links to this one go too: its index (and tap) may be reused.
-            let mut inbound = Vec::new();
-            for other in inner.vms.values_mut() {
-                other.links.retain(|l| {
-                    let to_it = l.target == id;
-                    if to_it {
-                        inbound.push(l.clone());
-                    }
-                    !to_it
-                });
-            }
-            (info, entry, inbound)
+        let removal = self.begin_removal(id).await?;
+        // In its own task: if the caller disconnects, the clean-up still finishes.
+        let st = self.clone();
+        if let Err(e) = tokio::spawn(async move { st.finish_removal(removal).await }).await {
+            tracing::error!(id, error = %e, "removing the VM failed");
+        }
+        Ok(())
+    }
+
+    /// Takes the VM off the lists and marks it as being removed.
+    async fn begin_removal(&self, id: &str) -> std::result::Result<Removal, bool> {
+        let mut inner = self.lock_idle(id).await;
+        if inner.booting.contains(id) {
+            return Err(false);
+        }
+        let (info, entry) = if let Some(e) = inner.vms.remove(id) {
+            (e.info.clone(), Some(e))
+        } else if let Some(d) = inner.down.remove(id) {
+            (d.info, None)
+        } else if let Some(p) = inner.parked.remove(id) {
+            (p.info, None)
+        } else {
+            return Err(true);
         };
+        inner.busy.insert(id.to_string());
+        inner.removing.insert(id.to_string());
+        // Other VMs' links to this one go too: its index (and tap) may be reused.
+        let mut links = Vec::new();
+        for other in inner.vms.values_mut() {
+            other.links.retain(|l| {
+                let to_it = l.target == id;
+                if to_it {
+                    links.push(l.clone());
+                }
+                !to_it
+            });
+        }
         if let Some(e) = &entry {
             links.extend(e.links.iter().cloned());
         }
+        Ok(Removal { info, entry, links })
+    }
+
+    /// Stops the VM, deletes what it had, and last takes the mark away.
+    async fn finish_removal(&self, Removal { info, entry, links }: Removal) {
+        let id = info.id.as_str();
         revoke(&links).await;
         if let Some(e) = entry {
             if info.durable || !info.volumes.is_empty() {
@@ -473,8 +503,11 @@ impl AppState {
         if info.durable {
             specs::remove(&self.cfg.specs_dir, id).await;
         }
+        let mut inner = self.inner.lock().await;
+        inner.removing.remove(id);
+        inner.busy.remove(id);
+        inner.free(id, info.index);
         tracing::info!(id, "VM removed");
-        Ok(())
     }
 
     /// The state, once no operation is running on VM `id` (a backup pauses it for a moment, a
@@ -661,12 +694,14 @@ impl AppState {
         Ok(self.volume_offline(volume, self.volumes.resize(volume, size_mib)).await?.0)
     }
 
-    /// Waits until no backup, restore or resize holds these volumes.
-    pub async fn wait_for_volumes(&self, volumes: &[String]) {
+    /// Before creating VM `id`: waits until an old VM with that id is completely removed, and
+    /// no removal, backup, restore or resize holds these volumes.
+    pub async fn wait_until_free(&self, id: &str, volumes: &[String]) {
         loop {
             let held = {
                 let inner = self.inner.lock().await;
-                volumes.iter().any(|v| inner.volumes_in_use.get(v).is_some_and(|o| o == VOLUME_OP))
+                let soon_free = |o: &String| o == VOLUME_OP || inner.removing.contains(o);
+                inner.removing.contains(id) || volumes.iter().any(|v| inner.volumes_in_use.get(v).is_some_and(soon_free))
             };
             if !held {
                 return;
@@ -1349,6 +1384,77 @@ mod tests {
         assert!(matches!(st.stop_vm("app-1").await, Err(OpError::Conflict(_))));
         assert!(matches!(st.stop_vm("nope").await, Err(OpError::NotFound(_))));
         assert!(matches!(st.start_vm("nope").await, Err(OpError::NotFound(_))));
+    }
+
+    #[tokio::test]
+    async fn a_vm_created_again_waits_until_the_old_one_is_completely_removed() {
+        let st = test_state();
+        let id = "ca-storage";
+        let vol = vec![id.to_string()];
+        let work_dir = std::env::temp_dir().join(format!("ca-test-removal-{}", std::process::id()));
+        std::fs::create_dir_all(&work_dir).unwrap();
+
+        // A durable VM that is down, on index 2.
+        st.reserve(id, Some(2), &vol).await.unwrap();
+        let req: CreateVmRequest = serde_json::from_value(serde_json::json!({
+            "id": id, "kind": "service", "port": 3900, "durable": true,
+            "volumes": [{ "volume": id, "mount": "/data" }],
+        }))
+        .unwrap();
+        let info = VmInfo {
+            id: id.into(),
+            kind: WorkloadKind::Service,
+            index: 2,
+            tap: "ca-test-no-tap".into(),
+            host_ip: "172.16.2.1".into(),
+            guest_ip: "172.16.2.2".into(),
+            guest_mac: String::new(),
+            port: Some(3900),
+            pid: None,
+            state: "restarting".into(),
+            work_dir: work_dir.to_string_lossy().into_owned(),
+            durable: true,
+            volumes: vol.clone(),
+            restarts: 0,
+        };
+        {
+            let mut inner = st.inner.lock().await;
+            inner.booting.remove(id);
+            let down = DownVm { info, req, failures: 0, retry_at: Instant::now(), last_error: None };
+            inner.down.insert(id.into(), down);
+        }
+
+        let removal = st.begin_removal(id).await.unwrap_or_else(|_| panic!("it is there"));
+        // While it shuts down, nothing of it can be taken.
+        assert!(matches!(st.reserve(id, Some(2), &vol).await, Err(ReserveError::Exists(_))));
+        assert!(matches!(st.reserve("other", None, &vol).await, Err(ReserveError::VolumeBusy(_))));
+        assert_ne!(st.reserve("app-1", Some(2), &[]).await, Ok(2), "its index is still in use");
+
+        // Creating it again, attaching its volume and a second delete all wait.
+        let short = Duration::from_millis(250);
+        assert!(tokio::time::timeout(short, st.wait_until_free(id, &[])).await.is_err());
+        assert!(tokio::time::timeout(short, st.wait_until_free("other", &vol)).await.is_err());
+        assert!(tokio::time::timeout(short, st.remove_vm(id)).await.is_err());
+        st.wait_until_free("unrelated", &[]).await;
+
+        let again = tokio::spawn({
+            let (st, vol, work_dir) = (st.clone(), vol.clone(), work_dir.clone());
+            async move {
+                st.wait_until_free(id, &vol).await;
+                assert!(!work_dir.exists(), "the old VM's files are gone before the new one starts");
+                st.reserve(id, Some(2), &vol).await
+            }
+        });
+        tokio::time::sleep(short).await;
+        assert!(!again.is_finished());
+        st.finish_removal(removal).await;
+        assert_eq!(again.await.unwrap(), Ok(2), "same id, IP and volume");
+
+        st.release(id, 2, None).await;
+        let inner = st.inner.lock().await;
+        assert!(inner.removing.is_empty() && inner.busy.is_empty() && inner.volumes_in_use.is_empty());
+        drop(inner);
+        assert_eq!(st.remove_vm(id).await, Err(true), "no such VM any more");
     }
 
     #[test]

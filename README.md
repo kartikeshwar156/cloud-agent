@@ -11,7 +11,7 @@ Firecracker microVM. Written in Rust. See `Startup_Plan_Agent_Cloud.md` for the 
    ca-mcp ───────────────┐                         ▼
                          ├──► ca-api  (control plane :8080) ◄── ca  (CLI)
                          │      │ analyzer → manifest
-                         │      │ services → a database VM per project (Postgres 18, Valkey 9), env vars
+                         │      │ services → a database VM and a storage bucket per project, env vars
                          │      │ scheduler → pick host
                          │      ▼
                          │   ca-hostagent  (root, :7070, one per server)
@@ -24,6 +24,7 @@ Firecracker microVM. Written in Rust. See `Startup_Plan_Agent_Cloud.md` for the 
                                 ▲ health check: app port from the host (web) / ca-app stays up (worker)
                                 │ link (iptables CA-LINKS: one port, app VM → its database VM only)
                              database microVM (durable): ca-postgres / ca-mysql / …, data on a volume
+                             storage microVM (durable, one per host): ca-garage, a bucket per project
 ```
 
 ## What works and what is stubbed
@@ -44,9 +45,10 @@ Firecracker microVM. Written in Rust. See `Startup_Plan_Agent_Cloud.md` for the 
 | A database VM per project: PostgreSQL 18 + pgvector, Valkey 9; passwords encrypted (AES-256-GCM); repaired by reconcile | `crates/api` (`dbvm.rs`, `secrets.rs`), `crates/services` | working (one host) |
 | Shared Postgres per project (role + database), the Phase 1 way | `crates/services` | working with `CA_SERVICES_MODE=shared` |
 | Backups (by hand; daily is off by default; restore), app volumes, resizing | `crates/hostagent`, `crates/api` | working |
-| S3 storage, email, app auth | `crates/services` | planned; stubs with a written plan |
+| File storage: a private S3-compatible bucket per project (Garage), upload/download links, size limits | `crates/api` (`storage.rs`, `garage.rs`), `crates/services` | built; tested against a fake Garage, real checks in `phase_Tests/Phase_2_Round_3.md` |
+| Email, app auth | `crates/services` | planned; stubs with a written plan |
 | Platform OAuth 2.1 (needed for remote MCP connectors) | `crates/api/src/auth.rs` | shared bearer token for now |
-| MCP server (stdio) | `crates/mcp` | working, 16 tools |
+| MCP server (stdio) | `crates/mcp` | working, 18 tools |
 | CLI `ca` (`--format json`, exit codes 0 live / 1 failed / 2 needs input) | `crates/cli` | working |
 | Guest agent `/health`, `/ready?check=tcp:PORT` | `guest` | working (TCP; vsock is the next step) |
 | Scheduler | `crates/scheduler` | single host |
@@ -167,6 +169,19 @@ sudo images/build-runtime.sh valkey9          # for apps that use Redis (served 
 `ca services NAME add redis` adds a database the analyzer did not detect. The passwords are stored
 encrypted with the key in `~/.config/cloud-agent/secret.key`: keep that file.
 
+An app that uses an S3 library (`boto3`, `@aws-sdk/client-s3`, …) gets a private bucket for its files.
+All buckets are in one storage VM, which needs its image once:
+
+```bash
+sudo images/build-runtime.sh garage2
+ca create photos examples/python-photos && ca deploy photos
+ca storage photos                    # bucket, limit, files, bytes used, env var names
+ca storage photos add --limit 5G     # change the limit (1 GB by default)
+```
+
+`ca storage NAME add` gives a bucket to an app where none was detected. The upload and download links
+work from this machine only, until there is an edge proxy (Phase 3). `ca backups` does not include the files in buckets.
+
 The Phase 1 way, one database per app on a shared Postgres on the host, still works with
 `CA_SERVICES_MODE=shared`:
 
@@ -229,6 +244,9 @@ Manual checks per phase (real Firecracker, needs sudo) are in `phase_Tests/`.
 | `CA_BACKUP_INTERVAL_SECS` | api | `0` (only by hand); e.g. `86400` backs up every volume once a day |
 | `CA_MAX_APP_MEM_MIB`, `CA_MAX_APP_VCPUS` | api | `4096`, `4` (the most `ca deploy --memory / --cpus` may ask for) |
 | `CA_BACKUP_KEEP_DAYS` | api | `7` (`0`: keep all; the newest backup of a live volume is always kept) |
+| `CA_STORAGE_LIMIT_MIB` | api | `1024` (size limit of a new bucket) |
+| `CA_STORAGE_VOLUME_MIB` | api | `20480` (disk of the storage VM, and the largest limit; can only grow) |
+| `CA_STORAGE_PUBLIC_URL` | api | unset: the storage VM's address (where browsers reach it; used in links) |
 | `CA_SECRET_KEY` / `CA_SECRET_KEY_FILE` | api | unset / `~/.config/cloud-agent/secret.key` (created, mode 600) |
 | `CA_TEST_DATABASE_URL` | `cargo test -p api` | unset (control-plane tests print SKIPPED) |
 | `CA_HOSTAGENT_URL` | api, cli | `http://127.0.0.1:7070` |
@@ -249,6 +267,9 @@ The phase plan is in `Notes/Phase_Based_Plan.md`; each finished phase has manual
   volumes, links, encrypted secrets, repair.
 - Phase 2 (round 2) ✅ MySQL 8.4, FerretDB 2 (MongoDB apps), backups and restore, app volumes, resizing,
   memory and CPUs per app, out-of-memory messages.
-- Phase 2 (round 3), next: blob storage (S3-compatible), a private bucket per project.
+- Phase 2 (round 3), built, manual checks to be run: blob storage (S3-compatible, Garage), a private
+  bucket per project, upload and download links, size limits.
+- Phase 2 (round 4), planned: VMs that keep running when the host agent restarts.
+- Phase 2 (round 5), planned: several apps per project that call each other by a fixed name.
 - Phases 3-8: real deploys (upload, zero downtime, domains), agent interface (OpenAPI, remote MCP),
   isolation (jailer, vsock), platform (accounts, cron), scale, business.

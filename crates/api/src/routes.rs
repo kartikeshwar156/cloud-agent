@@ -8,14 +8,14 @@ use axum::{middleware, Json, Router};
 use proto::{
     error_code, AddServiceRequest, AppVolumeInfo, AppVolumeRequest, CreateProjectRequest, DeployRequest, Deployment,
     DeploymentLogs, DeploymentStatus, LogKind, LogsResponse, Project, ProjectBackup, ProjectBackupRequest,
-    ResizeRequest, RestoreResult, ServiceInfo, ServiceKind, WorkloadKind,
+    ResizeRequest, RestoreResult, ServiceInfo, ServiceKind, StorageInfo, StorageRequest, WorkloadKind,
 };
 use serde::Deserialize;
 use serde_json::json;
 
 use crate::error::{ApiResult, AppError};
 use crate::reconcile::Report;
-use crate::{appvolume, auth, backups, db, dbvm, deploy, hostagent, jobs, reconcile, AppState};
+use crate::{appvolume, auth, backups, db, dbvm, deploy, hostagent, jobs, reconcile, storage, AppState};
 
 pub fn router(state: AppState) -> Router {
     Router::new()
@@ -32,6 +32,7 @@ pub fn router(state: AppState) -> Router {
         .route("/projects/{name}/services/{kind}/resize", post(resize_service))
         .route("/projects/{name}/volume", get(get_volume).put(put_volume).delete(remove_volume))
         .route("/projects/{name}/volume/resize", post(resize_volume))
+        .route("/projects/{name}/storage", get(get_storage).put(put_storage).delete(remove_storage))
         .route("/projects/{name}/backups", get(list_backups).post(create_backups))
         .route("/projects/{name}/backups/{id}", delete(delete_backup))
         .route("/projects/{name}/backups/{id}/restore", post(restore_backup))
@@ -110,6 +111,7 @@ async fn delete_project(
         for engine in &services::vm::ENGINES {
             dbvm::delete_kept_data(&st, &name, engine).await?;
         }
+        storage::delete_kept_data(&st, &name).await?;
         appvolume::delete_data(&st, &name).await?;
     }
     db::delete_project(&st.db, &name).await?;
@@ -322,10 +324,12 @@ async fn remove_service(
     no_deploy_running(&st, &name).await?;
     let kind = service_kind(&kind)?;
     if q.delete_data && db::get_service(&st.db, &name, kind).await?.is_none() {
-        if let Some(engine) = services::vm::engine(kind) {
-            if dbvm::delete_kept_data(&st, &name, &engine).await? {
-                return Ok(StatusCode::NO_CONTENT);
-            }
+        let deleted = match services::vm::engine(kind) {
+            Some(engine) => dbvm::delete_kept_data(&st, &name, &engine).await?,
+            None => kind == ServiceKind::ObjectStorage && storage::delete_kept_data(&st, &name).await?,
+        };
+        if deleted {
+            return Ok(StatusCode::NO_CONTENT);
         }
     }
     let row = service_row(&st, &name, kind).await?;
@@ -361,6 +365,10 @@ async fn resize_service(
     no_deploy_running(&st, &name).await?;
     let kind = service_kind(&kind)?;
     let row = service_row(&st, &name, kind).await?;
+    if row.mode == storage::MODE {
+        return Err(bad_request("a bucket has a size limit, not a volume of its own")
+            .hint(format!("change it: ca storage {name} add --limit 5G")));
+    }
     if row.volume.is_none() {
         return Err(bad_request(&format!("the {} service of {name} has no volume (mode {})", row.kind, row.mode)));
     }
@@ -436,6 +444,58 @@ async fn remove_volume(
     }
     db::delete_app_volume(&st.db, &name).await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+// ---------------------------------------------------------------- object storage
+
+async fn bucket_row(st: &AppState, name: &str) -> ApiResult<db::ServiceRow> {
+    project(st, name).await?;
+    db::get_service(&st.db, name, ServiceKind::ObjectStorage).await?.filter(|r| r.mode == storage::MODE).ok_or_else(|| {
+        AppError::new(StatusCode::NOT_FOUND, format!("{name} has no storage")).hint(format!("add it: ca storage {name} add"))
+    })
+}
+
+async fn get_storage(State(st): State<AppState>, Path(name): Path<String>) -> ApiResult<Json<StorageInfo>> {
+    let row = bucket_row(&st, &name).await?;
+    Ok(Json(storage::info(&st, &row).await?))
+}
+
+/// Adds a bucket, or changes the limit of the one it has. Waits until it is ready; the next
+/// deploy gets its env vars. Files kept by an earlier removal are found again.
+async fn put_storage(
+    State(st): State<AppState>,
+    Path(name): Path<String>,
+    Json(req): Json<StorageRequest>,
+) -> ApiResult<Json<StorageInfo>> {
+    project(&st, &name).await?;
+    if st.cfg.services.mode != services::ServicesMode::Vm {
+        return Err(bad_request("object storage needs CA_SERVICES_MODE=vm (the default)"));
+    }
+    let max = st.cfg.storage.volume_mib;
+    if req.limit_mib.is_some_and(|l| !(1..=max).contains(&l)) {
+        return Err(bad_request(&format!("the limit must be 1 to {max} MB (the size of the storage disk)")));
+    }
+    no_deploy_running(&st, &name).await?;
+    let host = match dbvm::host_of(&st, &name).await? {
+        Some(h) => st.scheduler.lock().await.get(&h).cloned(),
+        None => st.scheduler.lock().await.pick().cloned(),
+    }
+    .ok_or_else(|| AppError::new(StatusCode::SERVICE_UNAVAILABLE, "no host has free capacity").code(error_code::NO_CAPACITY))?;
+    // A detected bucket is not "requested" just because its limit changes.
+    if db::get_service(&st.db, &name, ServiceKind::ObjectStorage).await?.is_none() {
+        db::request_service(&st.db, &name, ServiceKind::ObjectStorage).await?;
+    }
+    storage::provision(&st, &name, &host, req.limit_mib, None).await?;
+    Ok(Json(storage::info(&st, &bucket_row(&st, &name).await?).await?))
+}
+
+/// The app loses access at once. The files are kept unless `delete_data=true`.
+async fn remove_storage(
+    st: State<AppState>,
+    Path(name): Path<String>,
+    q: Query<DeleteQuery>,
+) -> ApiResult<StatusCode> {
+    remove_service(st, Path((name, "object_storage".into())), q).await
 }
 
 // ---------------------------------------------------------------- backups

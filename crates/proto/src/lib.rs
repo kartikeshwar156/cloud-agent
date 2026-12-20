@@ -371,6 +371,39 @@ pub struct AppVolumeInfo {
     pub attached_to: Option<String>,
 }
 
+/// `PUT /projects/{name}/storage`: a private bucket (S3-compatible) for the app's files.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct StorageRequest {
+    /// The most it may hold. None: unchanged, or the default for a new bucket.
+    #[serde(default)]
+    pub limit_mib: Option<u32>,
+}
+
+/// A project's bucket. Never contains the secret key: only the app gets it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StorageInfo {
+    pub bucket: String,
+    pub ready: bool,
+    pub detail: String,
+    /// Added by hand, not detected in the code.
+    pub requested: bool,
+    /// Where the app reaches it (`S3_ENDPOINT`).
+    pub endpoint: String,
+    /// Where browsers reach it (`S3_PUBLIC_ENDPOINT`): upload and download links are made with it.
+    pub public_endpoint: String,
+    pub region: String,
+    pub limit_mib: u32,
+    /// None: the storage VM does not answer.
+    pub used_bytes: Option<u64>,
+    pub files: Option<u64>,
+    /// Env var names the app gets.
+    pub env: Vec<String>,
+    /// The storage VM all projects of the host share, and its state.
+    pub vm: String,
+    pub state: String,
+    pub host: String,
+}
+
 /// `POST /projects/{name}/services/{kind}/resize` and `POST /projects/{name}/volume/resize`
 pub type ResizeRequest = ResizeVolumeRequest;
 

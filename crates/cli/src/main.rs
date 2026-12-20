@@ -115,6 +115,13 @@ enum Cmd {
         #[command(subcommand)]
         action: Option<VolumeCmd>,
     },
+    /// Storage for the app's files (photos, uploads): a private S3-compatible bucket. Show it,
+    /// or add/remove it.
+    Storage {
+        name: String,
+        #[command(subcommand)]
+        action: Option<StorageCmd>,
+    },
     /// Backups of a project's databases and volume: list them, or create/restore/delete one.
     /// Also works after the project was deleted.
     Backups {
@@ -122,11 +129,11 @@ enum Cmd {
         #[command(subcommand)]
         action: Option<BackupCmd>,
     },
-    /// Delete a project: its app VM and its database VMs. The data (volumes) and the database
-    /// passwords are kept, unless --delete-data.
+    /// Delete a project: its app VM and its database VMs. The data (volumes, files in its
+    /// bucket) and the passwords are kept, unless --delete-data.
     Delete {
         name: String,
-        /// Also delete the databases' and the app's volumes, and the passwords. Backups are
+        /// Also delete the databases' and the app's volumes, the files, and the passwords. Backups are
         /// kept until they expire (see `ca backups`).
         #[arg(long, requires = "confirm")]
         delete_data: bool,
@@ -158,6 +165,29 @@ enum VolumeCmd {
     /// Take it away from the next deploy. The data is kept unless --delete-data.
     Remove {
         /// Also delete the data. The app must be stopped.
+        #[arg(long, requires = "confirm")]
+        delete_data: bool,
+        /// Required with --delete-data.
+        #[arg(long)]
+        confirm: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum StorageCmd {
+    /// Add a bucket, or change the limit of the one it has. The next deploy gets its S3_* and
+    /// AWS_* env vars.
+    Add {
+        /// The most it may hold, e.g. 500M, 5G. Default: 1G, or unchanged.
+        #[arg(long, value_parser = parse_size)]
+        limit: Option<u32>,
+    },
+    /// Its size, limit, addresses and env var names (never the secret key). The default.
+    Show,
+    /// Take the bucket away; the app loses access at once. The files are kept unless
+    /// --delete-data.
+    Remove {
+        /// Also delete all its files. Cannot be undone.
         #[arg(long, requires = "confirm")]
         delete_data: bool,
         /// Required with --delete-data.
@@ -332,7 +362,7 @@ async fn run(cli: &Cli) -> Result<Output, Failure> {
                     error_code::BUILD_FAILED => format!("see the build output: ca logs {name} --kind build"),
                     error_code::OUT_OF_MEMORY => format!("`error` above says how much memory to try; its console: ca logs {name} --deployment {id}"),
                     error_code::IMAGE_MISSING => "an operator must install the runtime image on the host".into(),
-                    error_code::SERVICE_FAILED => format!("see the database console: ca services {name} logs <kind>"),
+                    error_code::SERVICE_FAILED => format!("`error` above says which service; a database's console: ca services {name} logs <kind>"),
                     _ => format!("see the console: ca logs {name} --deployment {id}"),
                 };
                 let status = done["status"].as_str().unwrap_or_default();
@@ -427,6 +457,31 @@ async fn run(cli: &Cli) -> Result<Output, Failure> {
                     Ok(Output::Message(
                         format!("volume of {name}: {what}"),
                         json!({ "removed": "volume", "project": name, "data_deleted": delete_data }),
+                    ))
+                }
+            }
+        }
+        Cmd::Storage { name, action } => {
+            let base = format!("/projects/{name}/storage");
+            match action {
+                None | Some(StorageCmd::Show) => Ok(Output::Json(call(cli, &http, reqwest::Method::GET, &base, None).await?)),
+                Some(StorageCmd::Add { limit }) => {
+                    if cli.format == Format::Text {
+                        eprintln!("preparing the bucket of {name} (the first one starts the storage VM)...");
+                    }
+                    let body = json!({ "limit_mib": limit });
+                    let v = call(cli, &http, reqwest::Method::PUT, &base, Some(body)).await?;
+                    if cli.format == Format::Text {
+                        eprintln!("a new bucket reaches the app with the next deploy: ca deploy {name}");
+                    }
+                    Ok(Output::Json(v))
+                }
+                Some(StorageCmd::Remove { delete_data, .. }) => {
+                    call(cli, &http, reqwest::Method::DELETE, &format!("{base}?delete_data={delete_data}"), None).await?;
+                    let what = if *delete_data { "removed, files deleted" } else { "removed, files kept" };
+                    Ok(Output::Message(
+                        format!("storage of {name}: {what}"),
+                        json!({ "removed": "storage", "project": name, "data_deleted": delete_data }),
                     ))
                 }
             }
@@ -612,5 +667,8 @@ mod tests {
         assert!(!parse(&["volume", "shop", "remove", "--delete-data"]));
         assert!(parse(&["volume", "shop", "remove"]));
         assert!(parse(&["volume", "shop", "add", "/data", "--size", "2G"]));
+        assert!(!parse(&["storage", "shop", "remove", "--delete-data"]));
+        assert!(parse(&["storage", "shop", "remove", "--delete-data", "--confirm"]));
+        assert!(parse(&["storage", "shop", "add", "--limit", "5G"]) && parse(&["storage", "shop"]));
     }
 }

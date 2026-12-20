@@ -12,7 +12,7 @@ use std::time::Duration;
 use api::{Config, Running};
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
-use axum::routing::{delete, get, post};
+use axum::routing::{any, delete, get, post};
 use axum::{Json, Router};
 use proto::{
     BackupInfo, BuildRequest, BuildResult, CreateBackupRequest, CreateVmRequest, LogsResponse, ReadyResponse,
@@ -216,6 +216,9 @@ async fn spawn_fake_hostagent() -> (String, FakeState) {
                 let port = if req.kind == WorkloadKind::Worker { None } else { req.port };
                 let mut vm = vm_info(&req.id, index, port);
                 vm.kind = req.kind;
+                if req.id == "ca-storage" {
+                    vm.guest_ip = "127.0.0.1".into(); // the fake Garage
+                }
                 vm.durable = req.durable;
                 vm.volumes = req.volumes.iter().map(|m| m.volume.clone()).collect();
                 f.vms.insert(req.id.clone(), vm.clone());
@@ -438,6 +441,158 @@ struct Harness {
     running: Running,
 }
 
+// ---------------------------------------------------------------- fake Garage (storage VM)
+
+#[derive(Default, Debug)]
+struct FakeBucket {
+    id: String,
+    /// Key id -> may read and write.
+    keys: BTreeSet<String>,
+    max_size: Option<u64>,
+    cors: bool,
+    files: BTreeSet<String>,
+}
+
+#[derive(Default)]
+struct FakeGarage {
+    buckets: BTreeMap<String, FakeBucket>,
+    /// Key id -> secret.
+    keys: BTreeMap<String, String>,
+    deleted_keys: BTreeSet<String>,
+    made: usize,
+    token: Option<String>,
+    broken: bool,
+}
+
+type GarageState = Arc<Mutex<FakeGarage>>;
+
+/// The admin API and the S3 API on one port. Like the real one, it never takes a deleted key's
+/// id again and does not delete a bucket that still has files.
+async fn fake_garage(
+    State(g): State<GarageState>,
+    req: axum::extract::Request,
+) -> Result<String, (StatusCode, String)> {
+    let (parts, body) = req.into_parts();
+    let body = axum::body::to_bytes(body, 1 << 20).await.unwrap();
+    let text = String::from_utf8(body.to_vec()).unwrap();
+    let query = parts.uri.query().unwrap_or_default().to_string();
+    let auth = parts.headers.get("authorization").map(|v| v.to_str().unwrap().to_string()).unwrap_or_default();
+    let mut g = g.lock().unwrap();
+    let err = |status: u16, code: &str| {
+        Err((StatusCode::from_u16(status).unwrap(), json!({ "code": code, "message": format!("{code}!") }).to_string()))
+    };
+    if g.broken {
+        return err(503, "Unavailable");
+    }
+    let param = |k: &str| query.split('&').find_map(|p| p.strip_prefix(&format!("{k}="))).unwrap_or_default().to_string();
+    let Some(call) = parts.uri.path().strip_prefix("/v2/") else {
+        // S3: /bucket?list-type=2 or ?delete=, signed with a key that may open the bucket.
+        let name = parts.uri.path().trim_matches('/').to_string();
+        let key = auth.split("Credential=").nth(1).and_then(|c| c.split('/').next()).unwrap_or_default().to_string();
+        assert!(auth.starts_with("AWS4-HMAC-SHA256 ") && g.keys.contains_key(&key), "{auth}");
+        let b = g.buckets.get_mut(&name).expect("bucket");
+        assert!(b.keys.contains(&key), "{key} may not open {name}");
+        if query.starts_with("delete=") {
+            b.files.retain(|f| !text.contains(&format!("<Key>{}</Key>", f.replace('&', "&amp;"))));
+            return Ok("<DeleteResult></DeleteResult>".into());
+        }
+        // Two at a time, so that emptying a bucket takes several rounds.
+        let files: String = b.files.iter().take(2).map(|f| format!("<Key>{}</Key>", f.replace('&', "%26").replace(' ', "%20"))).collect();
+        return Ok(format!("<ListBucketResult>{files}</ListBucketResult>"));
+    };
+    let token = auth.strip_prefix("Bearer ").expect("a token").to_string();
+    assert_eq!(*g.token.get_or_insert(token.clone()), token, "always the same admin token");
+    let v: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+    let of = |k: &str| v[k].as_str().unwrap_or_default().to_string();
+    let show = |name: &str, b: &FakeBucket| {
+        let keys: Vec<Value> = b.keys.iter().map(|k| json!({ "accessKeyId": k })).collect();
+        json!({ "id": b.id, "globalAliases": [name], "keys": keys, "objects": b.files.len(), "bytes": b.files.len() * 10,
+                "quotas": { "maxSize": b.max_size, "maxObjects": null } })
+            .to_string()
+    };
+    match call {
+        "ListBuckets" => Ok(json!(g.buckets.values().map(|b| json!({ "id": b.id })).collect::<Vec<_>>()).to_string()),
+        "GetBucketInfo" => match g.buckets.get(&param("globalAlias")) {
+            Some(b) => Ok(show(&param("globalAlias"), b)),
+            None => err(404, "NoSuchBucket"),
+        },
+        "CreateBucket" => {
+            g.made += 1;
+            let b = FakeBucket { id: format!("b{}", g.made), ..Default::default() };
+            let text = show(&of("globalAlias"), &b);
+            g.buckets.insert(of("globalAlias"), b);
+            Ok(text)
+        }
+        "GetKeyInfo" if g.keys.contains_key(&param("id")) => Ok("{}".into()),
+        "GetKeyInfo" => err(404, "NoSuchAccessKey"),
+        "ImportKey" => {
+            let id = of("accessKeyId");
+            if g.deleted_keys.contains(&id) || g.keys.contains_key(&id) {
+                return err(409, "KeyAlreadyExists");
+            }
+            g.keys.insert(id, of("secretAccessKey"));
+            Ok("{}".into())
+        }
+        "DeleteKey" => {
+            let id = param("id");
+            if g.keys.remove(&id).is_none() {
+                return err(404, "NoSuchAccessKey");
+            }
+            g.buckets.values_mut().for_each(|b| {
+                b.keys.remove(&id);
+            });
+            g.deleted_keys.insert(id);
+            Ok(String::new())
+        }
+        "UpdateBucket" | "AllowBucketKey" | "DenyBucketKey" | "CleanupIncompleteUploads" | "DeleteBucket" => {
+            let id = if v["bucketId"].is_null() { param("id") } else { of("bucketId") };
+            let Some(name) = g.buckets.iter().find(|(_, b)| b.id == id).map(|(n, _)| n.clone()) else {
+                return err(404, "NoSuchBucket");
+            };
+            let b = g.buckets.get_mut(&name).unwrap();
+            match call {
+                "UpdateBucket" => {
+                    b.max_size = v["quotas"]["maxSize"].as_u64();
+                    b.cors = v["corsRules"][0]["AllowedOrigin"] == json!(["*"]);
+                }
+                "AllowBucketKey" => {
+                    b.keys.insert(of("accessKeyId"));
+                }
+                "DenyBucketKey" => {
+                    b.keys.remove(&of("accessKeyId"));
+                }
+                "DeleteBucket" if !b.files.is_empty() => return err(409, "BucketNotEmpty"),
+                "DeleteBucket" => {
+                    g.buckets.remove(&name);
+                }
+                _ => {}
+            }
+            Ok("{}".into())
+        }
+        other => panic!("unexpected call {other}"),
+    }
+}
+
+async fn spawn_fake_garage() -> (u16, GarageState) {
+    let garage: GarageState = Arc::default();
+    let app = Router::new().fallback(any(fake_garage)).with_state(garage.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (port, garage)
+}
+
+/// [`harness_vm`] plus a fake Garage, which answers at the storage VM's address.
+async fn harness_storage() -> Option<(Harness, GarageState)> {
+    let db_url = fresh_database().await?;
+    let (fake_url, fake) = spawn_fake_hostagent().await;
+    let (port, garage) = spawn_fake_garage().await;
+    let mut cfg = config_vm(&db_url, &fake_url, 1);
+    (cfg.storage.s3_port, cfg.storage.admin_port) = (port, port);
+    let (api, running) = serve(cfg).await;
+    Some((Harness { api, http: reqwest::Client::new(), fake, fake_url, db_url, running }, garage))
+}
+
 /// Shared services mode: the Phase 1 / 1.5 tests are about deploys, not databases (the shared
 /// Postgres is not configured, so services are only reported as pending). [`harness_vm`] gives
 /// every project its own database VMs, the default outside tests.
@@ -455,6 +610,7 @@ fn config_vm(db_url: &str, hostagent_url: &str, workers: usize) -> Config {
         apps_domain: Some("apps.test".into()),
         api_token: None,
         services: Default::default(),
+        storage: Default::default(),
         deploy_workers: workers,
         // Tests call /admin/reconcile themselves.
         reconcile_interval: Duration::from_secs(3600),
@@ -1585,4 +1741,161 @@ async fn a_backup_is_made_every_day_and_old_ones_are_deleted() {
     }
     let (made, deleted) = api::backups::run_due(st).await.unwrap();
     assert_eq!((made.len(), deleted), (1, vec!["shop-postgres-1000".to_string()]));
+}
+
+// ---------------------------------------------------------------- object storage
+
+#[tokio::test]
+async fn projects_get_their_own_bucket_in_one_shared_storage_vm() {
+    let Some((h, garage)) = harness_storage().await else { return };
+    h.create("photos", "python-photos").await;
+    let id = h.deploy("photos").await;
+    let d = h.wait_settled("photos", &id).await;
+    assert_eq!(d["status"], "running", "{d}");
+
+    let app = h.fake.lock().unwrap().create_req(&id);
+    let key = app.env["S3_ACCESS_KEY_ID"].clone();
+    assert_eq!(app.env["S3_BUCKET"], "app-photos-files");
+    assert_eq!(app.env["AWS_ACCESS_KEY_ID"], key);
+    assert!(app.env["DATABASE_URL"].starts_with("postgres://"), "its database works as before");
+    assert!(app.links.iter().any(|l| l.vm == "ca-storage") && app.links.len() == 2, "{:?}", app.links);
+    let node = h.fake.lock().unwrap().create_req("ca-storage");
+    assert!(node.durable && node.image.as_deref() == Some("garage2") && node.volumes[0].volume == "ca-storage");
+    {
+        let g = garage.lock().unwrap();
+        let b = &g.buckets["app-photos-files"];
+        assert_eq!((b.max_size, b.cors), (Some(1 << 30), true));
+        assert_eq!(b.keys, BTreeSet::from([key.clone()]));
+        assert_eq!(g.keys[&key], app.env["S3_SECRET_ACCESS_KEY"]);
+    }
+    // The secret key is never shown.
+    let (_, info) = h.get("/projects/photos/storage").await;
+    assert_eq!((info["ready"].as_bool(), info["limit_mib"].as_u64(), info["files"].as_u64()), (Some(true), Some(1024), Some(0)), "{info}");
+    let (_, services) = h.get("/projects/photos/services").await;
+    for shown in [&info, &services, &d] {
+        assert!(!shown.to_string().contains(&app.env["S3_SECRET_ACCESS_KEY"]), "{shown}");
+    }
+
+    // A redeploy finds the same bucket and key; a second project shares the VM, not the key.
+    let id2 = h.deploy("photos").await;
+    assert_eq!(h.wait_settled("photos", &id2).await["status"], "running");
+    assert_eq!(h.fake.lock().unwrap().create_req(&id2).env, app.env);
+    h.create("blog", "hello-python").await;
+    let (s, v) = h.call(reqwest::Method::PUT, "/projects/blog/storage", Some(json!({ "limit_mib": 50 }))).await;
+    assert_eq!((s, v["limit_mib"].as_u64(), v["requested"].as_bool()), (StatusCode::OK, Some(50), Some(true)), "{v}");
+    let id3 = h.deploy("blog").await;
+    assert_eq!(h.wait_settled("blog", &id3).await["status"], "running");
+    let blog = h.fake.lock().unwrap().create_req(&id3);
+    assert_ne!(blog.env["S3_ACCESS_KEY_ID"], key);
+    assert_eq!(h.fake.lock().unwrap().creates_of("ca-storage"), 1);
+    assert_eq!(garage.lock().unwrap().buckets["app-blog-files"].max_size, Some(50 << 20), "the deploy kept the limit");
+
+    // Changing the limit, and limits that make no sense.
+    let (_, v) = h.call(reqwest::Method::PUT, "/projects/photos/storage", Some(json!({ "limit_mib": 2048 }))).await;
+    assert_eq!((v["limit_mib"].as_u64(), v["requested"].as_bool()), (Some(2048), Some(false)), "{v}");
+    for bad in [0, 50_000] {
+        let (s, e) = h.call(reqwest::Method::PUT, "/projects/photos/storage", Some(json!({ "limit_mib": bad }))).await;
+        assert_eq!((s, e["code"].as_str()), (StatusCode::BAD_REQUEST, Some("invalid_request")), "{e}");
+    }
+    let (s, _) = h.post("/projects/photos/services/object_storage/resize", json!({ "size_mib": 4096 })).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn files_are_kept_unless_asked_and_the_storage_vm_goes_with_the_last_bucket() {
+    let Some((h, garage)) = harness_storage().await else { return };
+    for p in ["shop", "blog"] {
+        h.create(p, "hello-python").await;
+        let (s, v) = h.call(reqwest::Method::PUT, &format!("/projects/{p}/storage"), Some(json!({}))).await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+    }
+    let has_vm = || h.fake.lock().unwrap().vms.contains_key("ca-storage");
+    let files = ["a.jpg", "b & c.jpg", "d.jpg"];
+    garage.lock().unwrap().buckets.get_mut("app-shop-files").unwrap().files = files.map(str::to_owned).into();
+    let key = garage.lock().unwrap().buckets["app-shop-files"].keys.first().unwrap().clone();
+
+    // Files kept: the key no longer opens the bucket, until it is added again.
+    let (s, e) = h.delete("/projects/shop/storage").await;
+    assert_eq!(s, StatusCode::NO_CONTENT, "{e}");
+    assert!(garage.lock().unwrap().buckets["app-shop-files"].keys.is_empty());
+    assert_eq!(h.get("/projects/shop/storage").await.0, StatusCode::NOT_FOUND);
+    let (_, v) = h.call(reqwest::Method::PUT, "/projects/shop/storage", Some(json!({}))).await;
+    assert_eq!(v["files"], 3, "{v}");
+    assert_eq!(garage.lock().unwrap().buckets["app-shop-files"].keys, BTreeSet::from([key.clone()]), "the same key");
+
+    // Deleting the project with its data; the other project is not touched.
+    let (s, e) = h.delete("/projects/shop?delete_data=true").await;
+    assert_eq!(s, StatusCode::NO_CONTENT, "{e}");
+    {
+        let g = garage.lock().unwrap();
+        assert_eq!(g.buckets.keys().collect::<Vec<_>>(), ["app-blog-files"]);
+        assert_eq!(g.keys.len(), 1, "no key is left behind: {:?}", g.keys.keys());
+        assert!(g.deleted_keys.contains(&key));
+    }
+    assert!(has_vm());
+
+    // The last bucket in use: the VM goes, but not the volume with the kept files.
+    h.delete("/projects/blog").await;
+    assert!(!has_vm());
+    assert!(h.fake.lock().unwrap().volumes.contains_key("ca-storage"));
+    let (_, r) = h.post("/admin/reconcile", json!({})).await;
+    assert_eq!(r["repaired"], json!([]), "it was removed on purpose: {r}");
+
+    // Deleting kept files starts the VM for a moment; then nothing is left.
+    h.create("blog", "hello-python").await;
+    let (s, e) = h.delete("/projects/blog?delete_data=true").await;
+    assert_eq!(s, StatusCode::NO_CONTENT, "{e}");
+    assert!(garage.lock().unwrap().buckets.is_empty());
+    {
+        let f = h.fake.lock().unwrap();
+        assert!(f.vms.is_empty() && f.volumes.is_empty(), "{:?} {:?}", f.vms.keys(), f.volumes.keys());
+    }
+    assert_eq!(secret_count(&h).await, 0);
+}
+
+#[tokio::test]
+async fn a_lost_storage_vm_is_repaired_and_a_cut_off_delete_can_be_finished() {
+    let Some((h, garage)) = harness_storage().await else { return };
+    h.create("shop", "hello-python").await;
+    let put = || h.call(reqwest::Method::PUT, "/projects/shop/storage", Some(json!({})));
+    assert_eq!(put().await.0, StatusCode::OK);
+    let before = h.fake.lock().unwrap().vms.remove("ca-storage").unwrap();
+    let (_, r) = h.post("/admin/reconcile", json!({})).await;
+    assert_eq!((&r["repaired"], &r["unknown"]), (&json!(["ca-storage"]), &json!([])), "{r}");
+    let again = h.fake.lock().unwrap().create_req("ca-storage");
+    assert_eq!(again.index, Some(before.index), "its old IP");
+    assert!(put().await.1["ready"].as_bool().unwrap(), "with the same admin token");
+
+    // The storage service fails in the middle of a delete: nothing is lost, and it can be
+    // finished or, as here, undone by adding the storage again.
+    garage.lock().unwrap().broken = true;
+    let (s, e) = h.delete("/projects/shop/storage?delete_data=true").await;
+    assert!(s.is_server_error(), "{e}");
+    assert_eq!(h.get("/projects/shop/storage").await.1["ready"], false);
+    {
+        let mut g = garage.lock().unwrap();
+        g.broken = false;
+        // It got as far as deleting the key, which can't come back under the same id.
+        let key = g.keys.pop_first().unwrap().0;
+        g.deleted_keys.insert(key.clone());
+        g.buckets.get_mut("app-shop-files").unwrap().keys.clear();
+    }
+    let (s, v) = put().await;
+    assert_eq!((s, v["ready"].as_bool()), (StatusCode::OK, Some(true)), "{v}");
+    let b_keys = garage.lock().unwrap().buckets["app-shop-files"].keys.clone();
+    assert_eq!(b_keys.len(), 1);
+    assert!(!garage.lock().unwrap().deleted_keys.contains(b_keys.first().unwrap()), "a new key");
+}
+
+#[tokio::test]
+async fn a_missing_storage_image_fails_the_deploy_with_what_to_do() {
+    let Some((h, _)) = harness_storage().await else { return };
+    h.create("photos", "python-photos").await;
+    h.fake.lock().unwrap().missing_images.insert("garage2".into());
+    let id = h.deploy("photos").await;
+    let d = h.wait_settled("photos", &id).await;
+    assert_eq!(d["error_code"], "image_missing", "{d}");
+    assert!(d["error"].as_str().unwrap().contains("build-runtime.sh garage2"), "{d}");
+    // Nothing was started, so the project can be deleted.
+    assert_eq!(h.delete("/projects/photos?delete_data=true").await.0, StatusCode::NO_CONTENT);
 }

@@ -60,7 +60,7 @@ async fn main() -> Result<()> {
                     "protocolVersion": params["protocolVersion"].as_str().unwrap_or(DEFAULT_PROTOCOL),
                     "capabilities": { "tools": {} },
                     "serverInfo": { "name": SERVER_NAME, "version": env!("CARGO_PKG_VERSION") },
-                    "instructions": "Deploy apps: call analyze_project, then create_project, then deploy. Dependencies are installed by a build step (build_command, detected from package.json / requirements.txt). A deploy is `running` only once the app answers on its port (workers: once the process stays up). On failure, read `error_code`: build_failed -> get_logs kind=build; health_check_failed -> get_logs kind=runtime; out_of_memory -> deploy again with more memory_mb; no_start_command -> pass start_command. Fix and redeploy; the previous deployment keeps serving until a new one is healthy. The app VM's disk is replaced on every deploy: files that must survive (uploads, SQLite) need add_volume. Before a risky change to data, call create_backup."
+                    "instructions": "Deploy apps: call analyze_project, then create_project, then deploy. Dependencies are installed by a build step (build_command, detected from package.json / requirements.txt). A deploy is `running` only once the app answers on its port (workers: once the process stays up). On failure, read `error_code`: build_failed -> get_logs kind=build; health_check_failed -> get_logs kind=runtime; out_of_memory -> deploy again with more memory_mb; no_start_command -> pass start_command. Fix and redeploy; the previous deployment keeps serving until a new one is healthy. The app VM's disk is replaced on every deploy: uploaded files belong in a bucket (add_storage, or automatic when the code uses an S3 library); files that must stay on disk (SQLite) need add_volume. Before a risky change to data, call create_backup."
                 }),
             ),
             "ping" => rpc_result(id, json!({})),
@@ -197,7 +197,7 @@ fn tools() -> Value {
         },
         {
             "name": "add_volume",
-            "description": "Give the app a persistent disk, mounted at `mount` (e.g. /data), for files that must survive deploys (uploads, SQLite). Deploy again to mount it. One per project; calling it again changes the mount point or grows it. Deploys of an app with a volume have a few seconds of downtime.",
+            "description": "Give the app a persistent disk, mounted at `mount` (e.g. /data), for files that must be on a disk and survive deploys (SQLite, indexes); for uploads prefer add_storage. Deploy again to mount it. One per project; calling it again changes the mount point or grows it. Deploys of an app with a volume have a few seconds of downtime.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -207,6 +207,23 @@ fn tools() -> Value {
                 },
                 "required": ["name", "mount"]
             }
+        },
+        {
+            "name": "add_storage",
+            "description": "Give the app a private S3-compatible bucket for files (photos, uploads): use it instead of the app's disk, which is emptied on every deploy. Added by itself when the code uses boto3 or @aws-sdk/client-s3. Calling it again changes the limit. Deploy afterwards: the app gets S3_ENDPOINT, S3_PUBLIC_ENDPOINT, S3_REGION, S3_BUCKET, S3_ACCESS_KEY_ID, S3_SECRET_ACCESS_KEY and the AWS_* names the AWS SDKs read by themselves. Make upload/download links for browsers (presigned URLs, signature v4) with S3_PUBLIC_ENDPOINT as the endpoint.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string" },
+                    "limit_mib": { "type": "integer", "description": "the most the bucket may hold (default 1024)" }
+                },
+                "required": ["name"]
+            }
+        },
+        {
+            "name": "get_storage",
+            "description": "The project's bucket: how full it is, its limit, addresses and env var names. Never the secret key.",
+            "inputSchema": name_only.clone()
         },
         {
             "name": "list_backups",
@@ -333,6 +350,11 @@ async fn call_tool(ctx: &Ctx, name: &str, args: &Value) -> Result<String> {
             }
             api(ctx, reqwest::Method::PUT, &format!("/projects/{}/volume", arg("name")?), Some(body)).await
         }
+        "add_storage" => {
+            let body = json!({ "limit_mib": args["limit_mib"].as_u64() });
+            api(ctx, reqwest::Method::PUT, &format!("/projects/{}/storage", arg("name")?), Some(body)).await
+        }
+        "get_storage" => api(ctx, reqwest::Method::GET, &format!("/projects/{}/storage", arg("name")?), None).await,
         "list_backups" => api(ctx, reqwest::Method::GET, &format!("/projects/{}/backups", arg("name")?), None).await,
         "create_backup" => {
             let body = json!({ "source": args["source"].as_str() });

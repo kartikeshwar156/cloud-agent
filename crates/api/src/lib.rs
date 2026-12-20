@@ -24,6 +24,9 @@
 //!   PUT    /projects/{name}/volume           {mount, size_mib?}; the next deploy mounts it
 //!   DELETE /projects/{name}/volume           ?delete_data=true; else the data is kept
 //!   POST   /projects/{name}/volume/resize    {size_mib}
+//!   GET    /projects/{name}/storage          its bucket for files: usage, limit, env names
+//!   PUT    /projects/{name}/storage          {limit_mib?}: add a bucket, or change its limit
+//!   DELETE /projects/{name}/storage          ?delete_data=true; else the files are kept
 //!   GET    /projects/{name}/backups          of its databases and its volume, newest first;
 //!                                            also works after the project was deleted
 //!   POST   /projects/{name}/backups          {source?: postgres|...|volume}: back up now
@@ -42,11 +45,13 @@ pub mod db;
 pub mod dbvm;
 pub mod deploy;
 pub mod error;
+pub mod garage;
 pub mod hostagent;
 pub mod jobs;
 pub mod reconcile;
 pub mod routes;
 pub mod secrets;
+pub mod storage;
 
 use std::sync::Arc;
 
@@ -68,6 +73,8 @@ pub struct AppState {
     pub http: reqwest::Client,
     /// Wakes an idle worker when a job is queued.
     pub jobs_notify: Arc<Notify>,
+    /// Held while a storage VM is created, repaired or removed ([`storage`]).
+    pub storage_lock: Arc<Mutex<()>>,
 }
 
 /// A started control plane. Dropping it stops its background tasks.
@@ -103,6 +110,7 @@ pub async fn start(cfg: Config) -> Result<Running> {
         scheduler: Arc::new(Mutex::new(Scheduler::new(vec![local]))),
         http: reqwest::Client::new(),
         jobs_notify: Arc::new(Notify::new()),
+        storage_lock: Arc::default(),
     };
 
     let recovered = jobs::recover_interrupted(&state.db).await?;

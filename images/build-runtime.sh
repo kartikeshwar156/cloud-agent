@@ -7,14 +7,15 @@
 #   sudo images/build-runtime.sh valkey9    [BASE_ROOTFS]   database VMs: Valkey 9 (Redis-compatible)
 #   sudo images/build-runtime.sh mysql84    [BASE_ROOTFS]   database VMs: MySQL 8.4 LTS
 #   sudo images/build-runtime.sh ferretdb2  [BASE_ROOTFS]   database VMs: FerretDB 2 (MongoDB apps)
+#   sudo images/build-runtime.sh garage2    [BASE_ROOTFS]   the storage VM: Garage 2 (S3-compatible)
 #
 # Output: $CA_IMAGES_DIR/<name>.ext4 (default /var/lib/cloud-agent/images), grown to $IMAGE_SIZE
 # (default 4G; sparse, so it only uses the space it fills). The analyzer picks the runtime image
 # from the project's language (python -> python312, node -> node22); the control plane picks the
 # database image from the services a project needs (postgres -> postgres18, redis -> valkey9,
-# mysql -> mysql84, mongo -> ferretdb2).
+# mysql -> mysql84, mongo -> ferretdb2, object_storage -> garage2).
 # Needs internet access on the host (apt, nodejs.org, apt.postgresql.org,
-# repo.mysql.com, github.com). Takes a few minutes.
+# repo.mysql.com, github.com, garagehq.deuxfleurs.fr). Takes a few minutes.
 #
 # Runtime images get build tools (gcc, make, pkg-config, libpq headers) so dependencies with
 # native code (psycopg2, bcrypt, ...) can compile in the build VM. Database images get a start
@@ -24,9 +25,9 @@ set -euo pipefail
 
 RUNTIME="${1:-}"
 case "$RUNTIME" in
-  python312 | node22 | postgres18 | valkey9 | mysql84 | ferretdb2) ;;
+  python312 | node22 | postgres18 | valkey9 | mysql84 | ferretdb2 | garage2) ;;
   *)
-    echo "usage: sudo $0 python312|node22|postgres18|valkey9|mysql84|ferretdb2 [BASE_ROOTFS]" >&2
+    echo "usage: sudo $0 python312|node22|postgres18|valkey9|mysql84|ferretdb2|garage2 [BASE_ROOTFS]" >&2
     exit 2
     ;;
 esac
@@ -216,6 +217,27 @@ case "$RUNTIME" in
     sed "s/__PG_MAJOR__/${FERRETDB_PG}/" "$SCRIPT_DIR/ca-ferretdb.sh" > "$MNT/usr/local/bin/ca-ferretdb"
     chmod 755 "$MNT/usr/local/bin/ca-ferretdb"
     VERSION="FerretDB ${FERRETDB_VERSION}, documentdb ${DOCUMENTDB_VERSION}, $(in_chroot "/usr/lib/postgresql/${FERRETDB_PG}/bin/postgres --version")"
+    ;;
+  garage2)
+    # AGPL: we run the official binary unmodified.
+    GARAGE_VERSION="${GARAGE_VERSION:-2.6.0}"
+    case "$(uname -m)" in
+      x86_64 | aarch64) ;;
+      *) echo "unsupported architecture $(uname -m)" >&2; exit 1 ;;
+    esac
+    URL="https://garagehq.deuxfleurs.fr/_releases/v${GARAGE_VERSION}/$(uname -m)-unknown-linux-musl/garage"
+    echo "==> Garage ${GARAGE_VERSION}: $URL"
+    curl -fsSL "$URL" -o "$DOWNLOADS/garage"
+    # The project publishes no checksum file; set GARAGE_SHA256 to insist on a known one.
+    echo "    sha256 $(sha256sum "$DOWNLOADS/garage" | cut -d' ' -f1)"
+    if [[ -n "${GARAGE_SHA256:-}" ]]; then
+      echo "$GARAGE_SHA256  $DOWNLOADS/garage" | sha256sum -c --quiet -
+    fi
+    in_chroot "apt-get update -q --error-on=any && $APT_INSTALL ca-certificates curl \
+      && apt-get clean && rm -rf /var/lib/apt/lists/*"
+    install -m 755 "$DOWNLOADS/garage" "$MNT/usr/local/bin/garage"
+    install -m 755 "$SCRIPT_DIR/ca-garage.sh" "$MNT/usr/local/bin/ca-garage"
+    VERSION="$(in_chroot 'garage --version')"
     ;;
 esac
 

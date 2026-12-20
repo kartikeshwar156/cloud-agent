@@ -35,3 +35,18 @@ for b in json.load(sys.stdin):
     if (len(want) < 1 or b["source"] == want[0]) and (len(want) < 2 or b["reason"] == want[1]):
         print(b["id"]); break' "${@:2}"
 }
+
+# vmip ID: the address of a VM, e.g. vmip ca-storage
+vmip() {
+  curl -s localhost:7070/vms | python3 -c 'import json,sys; print(next((v["guest_ip"] for v in json.load(sys.stdin) if v["id"] == sys.argv[1]), ""))' "$1"
+}
+
+# appip PROJECT: the address of the project's running app VM
+appip() {
+  ca --format json status "$1" | python3 -c 'import json,sys; print(json.load(sys.stdin)["deployment"]["vm"]["guest_ip"])'
+}
+
+# jsonget NAME: one field of the JSON on stdin, e.g. app photos '/links?name=a' | jsonget upload
+jsonget() {
+  python3 -c 'import json,sys; print(json.load(sys.stdin)[sys.argv[1]])' "$1"
+}

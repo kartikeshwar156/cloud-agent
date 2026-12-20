@@ -10,6 +10,8 @@
 #           (images postgres18 / valkey9 / mysql84 / ferretdb2, see images/README.md). Passwords are stored encrypted
 #           with the key in ~/.config/cloud-agent/secret.key (created on first start; or set
 #           CA_SECRET_KEY / CA_SECRET_KEY_FILE). Keep that file: without it the passwords are lost.
+# File storage: projects that use an S3 library get a bucket in one shared storage VM (image garage2).
+#           CA_STORAGE_LIMIT_MIB (1024) and CA_STORAGE_VOLUME_MIB (20480) set its sizes.
 # Optional: CA_SERVICES_MODE=shared plus
 #           CA_POSTGRES_ADMIN_URL=postgres://postgres:PASSWORD@127.0.0.1:5432/postgres
 #           (the old Phase 1 way: one database per app on a shared server, no VMs)

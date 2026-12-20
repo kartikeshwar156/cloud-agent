@@ -22,7 +22,7 @@ use proto::{error_code, DeploymentStatus as S};
 use serde::Serialize;
 use tokio::task::JoinHandle;
 
-use crate::{db, deploy, dbvm, hostagent, jobs, AppState};
+use crate::{db, deploy, dbvm, hostagent, jobs, storage, AppState};
 
 #[derive(Debug, Default, Serialize)]
 pub struct Report {
@@ -104,6 +104,15 @@ pub async fn run_once(st: &AppState) -> Result<Report> {
             }
         }
 
+        let node = db::get_storage_node(&st.db, &host.name).await?;
+        if let Some(node) = &node {
+            match storage::repair(st, &host).await {
+                Ok(true) => report.repaired.push(node.vm_id.clone()),
+                Ok(false) => {}
+                Err(e) => tracing::warn!(vm = %node.vm_id, error = %format!("{e:#}"), "could not create the storage VM again"),
+            }
+        }
+
         // At the same time: an app that does not answer takes seconds to probe.
         let mut probes = tokio::task::JoinSet::new();
         for d in running.iter().filter(|d| d.warning.is_none()) {
@@ -127,7 +136,9 @@ pub async fn run_once(st: &AppState) -> Result<Report> {
 
         let ids: Vec<String> = vms.iter().map(|v| v.id.clone()).collect();
         let ours = db::classify_vm_ids(&st.db, &ids).await?;
-        let is_database = |id: &str| databases.iter().any(|r| r.vm_id.as_deref() == Some(id));
+        let is_database = |id: &str| {
+            databases.iter().any(|r| r.vm_id.as_deref() == Some(id)) || id == services::storage::VM_ID
+        };
         let mut slots_in_use = vms.len() as u32;
         for vm in &vms {
             if is_database(&vm.id) {

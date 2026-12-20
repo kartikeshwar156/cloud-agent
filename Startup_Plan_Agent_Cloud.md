@@ -107,6 +107,8 @@ Order of importance for vibe-coded apps: **Postgres >> Redis-compatible > Mongo-
   - Redis changed licenses in 2024 (later AGPL for Redis 8). **Valkey** (BSD) is the safe choice.
   - MinIO's community edition has had big licensing/distribution changes; evaluate **Garage**,
     **SeaweedFS**, Ceph RGW, or simply resell Cloudflare R2 / Backblaze B2 at the start.
+    *(Decided: Garage, self-hosted, one storage VM per host with a private bucket per project. Built in
+    Phase 2, round 3; see `Notes/Phase_Based_Plan.md`. It is AGPL, so we run it unmodified.)*
 
 ### 2.5 Networking and edge
 - Per-tenant isolation: each VM on its own tap, nftables rules so VMs can't reach each other or
@@ -161,7 +163,7 @@ Tools to expose (keep them coarse and safe):
 | Builds | Railpack/Nixpacks or Buildpacks -> OCI -> ext4 |
 | Edge | Caddy with on-demand TLS |
 | DBs | Postgres + PgBouncer, Valkey, FerretDB, MySQL later |
-| Object storage | R2/B2 resold first, then Garage/SeaweedFS |
+| Object storage | Garage, self-hosted (built); R2/B2 stay an option for larger scale |
 | Auth | Zitadel or Ory |
 | Email | SES/Postmark behind your API |
 | MCP | official Rust MCP SDK (`rmcp`), remote + stdio |
@@ -198,7 +200,9 @@ Tools to expose (keep them coarse and safe):
 ### Phase 2 — Databases and storage (weeks 7–10)
 - [ ] Repo analyzer + manifest.
 - [ ] Shared Postgres cluster with per-project DB/role, env injection, nightly + WAL backups.
-- [ ] Valkey, then FerretDB; S3-compatible bucket per project.
+- [x] Valkey, then FerretDB; S3-compatible bucket per project (built; manual checks of the bucket part to be run).
+- [ ] VMs that keep running when the host agent restarts; then several apps per project that call each
+  other (rounds 4 and 5 in `Notes/Phase_Based_Plan.md`).
 - Milestone: a Prisma + Postgres + Redis app deploys with zero manual config.
 
 ### Phase 3 — Agent interface (weeks 11–14)

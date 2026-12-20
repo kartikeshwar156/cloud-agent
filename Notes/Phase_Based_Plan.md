@@ -1,7 +1,8 @@
 # cloud-agent: phase-based plan
 
-*Updated 2026-12-19: blob storage moved from Phase 6 to Phase 2, round 3. The plan covers every
-feature on ample.computer's comparison page and its
+*Updated 2026-12-20: Phase 2, round 3 (blob storage) is built; its manual checks are still to be
+run. Rounds 4 (VMs that survive restarts) and 5 (apps that call each other) are planned. The plan covers
+every feature on ample.computer's comparison page and its
 `AGENTS.md`, mapped onto the current code.*
 
 ## Decisions
@@ -57,10 +58,11 @@ feature on ample.computer's comparison page and its
 | A2A endpoint, agent card, agent skills, `llms.txt`, MCP server card | 4 | 🟢 |
 | Isolation: jailer, cgroups, seccomp, vsock *(ours; needed before outside users)* | 5 | 🔵 |
 | Accounts, workspaces, scoped tokens, OAuth (client credentials, 15-minute tokens) | 6 | 🟢 |
+| Roles, invitations, sharing one project, history (our own addition) | 6 | 🟢 |
 | Agent signup without a person; claim by email within 48 h | 6 | 🟢 (🟠 real email from Phase 8) |
 | Scheduled jobs: cron or interval, time zone, command or HTTP request, retries, history | 6 | 🟢 HTTP / 🔵 command |
 | Raw machines: `server create --template`, `server exec`, `service start` | 6 | 🔵 |
-| S3-compatible storage buckets + upload URLs | 2, round 3 | 🔵 (Garage, self-hosted) |
+| S3-compatible storage buckets + upload URLs | 2, round 3 (built) | 🔵 (Garage, self-hosted); public links need Phase 3 |
 | Languages: Go, Ruby, PHP, Java, .NET, Elixir, Rust (besides Node, Python, static) | 6 | 🔵 |
 | Catalogue of verified framework recipes (Ample has 2,144) | 6 | 🟣 mechanism + ~20 recipes |
 | Idle sleep, wake on request, `awake` wrapper | 7 | 🔵 |
@@ -130,7 +132,8 @@ reached through it from the network.
 ### D5. Workspaces from the start
 - Migration `0002` adds `workspace text NOT NULL DEFAULT 'default'` to `projects`, `jobs` and
   every new table (done in 1.5).
-- Phase 6 then only has to filter by the caller's workspace, with no data migration.
+- Phase 6 then filters by the caller's workspace. Project names are still unique on the whole platform;
+  Phase 2, round 5 (item 8) makes them unique per workspace, which does need a migration.
 
 ---
 
@@ -212,8 +215,9 @@ Real apps install their dependencies and are reported healthy only when they act
 Checks with tick boxes are in `phase_Tests/Phase_2_Databases.md` (to be run by the user on real
 Firecracker). **Round 2 built** on branch `phase-2-round-2` (2026-12-19): 2A+, 2E, 2F, 2G
 and resizing. Added on the user's request: memory and CPUs per app, out-of-memory messages, and
-automatic backups off by default. Checks: `phase_Tests/Phase_2_Round_2.md`. **Round 3 is next:**
-blob storage (2H, below). Different from the plan below:
+automatic backups off by default. Checks: `phase_Tests/Phase_2_Round_2.md`. **Round 3 built** on
+branch `phase-2-round-3` (2026-12-20): blob storage (2H, see "Round 3" below). Checks, to be run by
+the user: `phase_Tests/Phase_2_Round_3.md`. Round 2's differences from the plan below:
 
 - 2G copies the whole volume while the VM is paused, instead of nightly dumps: one method for every
   engine and for app volumes, no dump tools or `/exec` needed. Backups are on the same host; sending
@@ -223,7 +227,7 @@ blob storage (2H, below). Different from the plan below:
 - Automatic backups are built but **off by default** (`CA_BACKUP_INTERVAL_SECS=0`): not core for the
   first release, planned as a premium feature (Phase 8). Backups by hand work.
 - App volumes stay as an optional extra, for apps that need a real disk (SQLite, existing software
-  that writes to a folder). The main place for uploads will be blob storage (round 3).
+  that writes to a folder). The main place for uploads is blob storage (round 3).
 - The images are targets of `images/build-runtime.sh`, not scripts of their own.
 
 Round 1's differences from the plan below:
@@ -262,7 +266,7 @@ Round 1's differences from the plan below:
 | 2G ✅ | **Backups:** nightly dumps (`pg_dump`, `mysqldump`, Valkey RDB) to `CA_BACKUP_DIR` with 7-day retention; `ca services restore`, resize, delete only with `--confirm`; deleting a project asks whether to keep the data | 🔵 | job `backup`; uses `/exec` → needs D2 exec (pulled forward from 5) |
 | 2I ✅ | **App size:** `ca deploy --memory 1024 --cpus 2` (also MCP), saved per project, limits `CA_MAX_APP_MEM_MIB` / `CA_MAX_APP_VCPUS` | 🔵 | migration `0005`; `deploy.rs`, `routes.rs` |
 | 2J ✅ | **Out of memory:** error code `out_of_memory` on a failed deploy, a `warning` on a running one, with the size to try | 🔵 | guest `/health` (`oom_kills`); host agent `/ready`; `reconcile.rs` |
-| 2H (round 3) | **Blob storage:** see below | 🔵 | `services/storage.rs`; `api/src/storage.rs` |
+| 2H ✅ (round 3) | **Blob storage:** see below | 🔵 | `services/storage.rs`; `api/src/storage.rs`, `garage.rs`; migration `0006` |
 | — ✅ | **Interface:** `ca services`, `GET/POST /projects/{n}/services`, MCP `list_services`, `provision_service`, `get_service` (password hidden), `service_logs` | 🟢 | `routes.rs`, `cli`, `mcp` |
 
 **Tests:**
@@ -276,7 +280,26 @@ Round 1's differences from the plan below:
   - pgvector works;
   - backup and restore work.
 
-### Round 3 (next): blob storage
+### Round 3 (built, checks to be run): blob storage
+
+Built on 2026-12-20 and tested against a fake Garage. **A real Garage has not run yet:** that is the
+first thing the manual checks do. Different from the table below, or decided while building:
+
+- **Garage 2.6.0,** the official binary, unmodified. The image is called `garage2`, like the others.
+- The storage VM and its volume are both called `ca-storage`: 512 MB, 1 CPU, a 20 GB sparse volume
+  (`CA_STORAGE_VOLUME_MIB`; a larger value grows it).
+- Buckets are named `app-<project>-files`.
+- The VM is **removed with the last bucket in use,** to free its memory. The volume stays while it
+  holds files that were kept.
+- **Size limit: 1 GB per project** (`CA_STORAGE_LIMIT_MIB`), changed with
+  `ca storage NAME add --limit 5G`, without a redeploy.
+- **No backups of the files in this round.** A copy of the storage volume holds every project's files
+  and can't restore one project. Copying bucket by bucket is in "Later".
+- The address in the links can be changed with `CA_STORAGE_PUBLIC_URL`, ready for the proxy of Phase 3.
+- The control plane talks to the storage VM directly, which works while it runs on the same machine.
+  With several hosts (Phase 7) these calls must go through the host agent.
+- An app that uses an S3 library now needs the `garage2` image. Before, it deployed with its storage
+  "pending".
 
 Moved here from Phase 6. Reason: web apps normally keep photos and files in blob storage and only
 their address in the database. It keeps app VMs stateless: no downtime on a deploy, several VMs can
@@ -290,14 +313,14 @@ share the files, and the browser can load them directly.
 
 | # | Item | Mark | Code |
 |---|---|---|---|
-| 1 | **One shared storage service per host:** Garage (open source, S3-compatible) in its own durable VM, its data on a volume. Not one per app: a bucket costs almost nothing, a VM costs memory. Started when the first project needs it | 🔵 | image target `garage` in `images/build-runtime.sh`, `images/ca-garage.sh`; durable VMs and volumes from 2A |
-| 2 | **A private bucket and key per project.** A key only opens its own bucket; it is stored encrypted, like database passwords. Created when the analyzer finds an S3 library (it already detects `boto3`, `@aws-sdk/client-s3`, `multer-s3`) or with `ca storage NAME add` | 🔵 | `api/src/storage.rs` (Garage admin API); a new migration; `secrets.rs` |
-| 3 | **Injected like a database:** `S3_ENDPOINT`, `S3_REGION`, `S3_BUCKET`, `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY`, and the `AWS_*` names the SDKs read by themselves | 🟢 | `services/storage.rs` (a stub today); `deploy.rs` |
-| 4 | **Network:** only app VMs of projects with a bucket can reach the service, and only its S3 port. The admin port is for the control plane alone | 🔵 | `links` from 2B |
-| 5 | **Upload and download links** (presigned URLs), so files don't pass through the app. The address is part of the signature, so the app needs a second one that browsers can reach: `S3_PUBLIC_ENDPOINT`. In this round it works from the dev machine; from the internet it needs the edge proxy (Phase 3) | 🔵 | made by the app's S3 library; CORS rule set on each bucket |
-| 6 | **Interface:** `ca storage NAME [add \| show \| remove --delete-data --confirm]`, REST, MCP. Deleting a project keeps its files unless asked, as for databases | 🟢 | `routes.rs`, `cli`, `mcp` |
-| 7 | **Size limit per project,** so one project can't fill the disk | 🔵 | Garage bucket quota; a `CA_…` setting |
-| 8 | **Example:** a photo app (Postgres + bucket) | 🔵 | `examples/python-photos` |
+| 1 ✅ | **One shared storage service per host:** Garage (open source, S3-compatible) in its own durable VM, its data on a volume. Not one per app: a bucket costs almost nothing, a VM costs memory. Started when the first project needs it | 🔵 | image target `garage2` in `images/build-runtime.sh`, `images/ca-garage.sh`; durable VMs and volumes from 2A |
+| 2 ✅ | **A private bucket and key per project.** A key only opens its own bucket; it is stored encrypted, like database passwords. Created when the analyzer finds an S3 library (it already detects `boto3`, `@aws-sdk/client-s3`, `multer-s3`) or with `ca storage NAME add` | 🔵 | `api/src/storage.rs`, `garage.rs` (Garage admin API); migration `0006`; `secrets.rs` |
+| 3 ✅ | **Injected like a database:** `S3_ENDPOINT`, `S3_REGION`, `S3_BUCKET`, `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY`, and the `AWS_*` names the SDKs read by themselves | 🟢 | `services/storage.rs`; `deploy.rs` |
+| 4 ✅ | **Network:** only app VMs of projects with a bucket can reach the service, and only its S3 port. The admin port is for the control plane alone | 🔵 | `links` from 2B |
+| 5 ✅ | **Upload and download links** (presigned URLs), so files don't pass through the app. The address is part of the signature, so the app needs a second one that browsers can reach: `S3_PUBLIC_ENDPOINT`. In this round it works from the dev machine; from the internet it needs the edge proxy (Phase 3) | 🔵 | made by the app's S3 library; CORS rule set on each bucket |
+| 6 ✅ | **Interface:** `ca storage NAME [add \| show \| remove --delete-data --confirm]`, REST, MCP. Deleting a project keeps its files unless asked, as for databases | 🟢 | `routes.rs`, `cli`, `mcp` |
+| 7 ✅ | **Size limit per project,** so one project can't fill the disk | 🔵 | Garage bucket quota; `CA_STORAGE_LIMIT_MIB` |
+| 8 ✅ | **Example:** a photo app (Postgres + bucket) | 🔵 | `examples/python-photos` |
 
 **Build order:** image and start script (1) → buckets, keys and quota (2, 7) → env and links (3, 4) →
 CLI, REST, MCP (6) → example and browser links (5, 8) → docs.
@@ -317,12 +340,82 @@ CLI, REST, MCP (6) → example and browser links (5, 8) → docs.
 **Not in this round:** public buckets and a CDN (Phase 7), storage on several hosts (Phase 7), billing
 by GB (Phase 8). If that one VM is down, no project on the host can reach its files.
 
-**To decide at the start:**
-- The Garage version. Its licence (AGPL) allows offering it as a service; changes to Garage itself
-  would have to be published, so we run it unmodified.
-- The default size limit per project.
-- Backups: a copy of the storage volume holds *every* project's files, so it can't restore just one
-  project. Either leave it to the operator, or copy bucket by bucket.
+**Licence:** Garage is AGPL. That allows offering it as a service; changes to Garage itself would
+have to be published, so we run it unmodified.
+
+### Round 4 (planned, not built): VMs that survive restarts
+
+Decided on 2026-12-20: a VM's life must not depend on the control plane or the host agent process.
+Closing the control plane already stops no VM. Closing the host agent stops all of them; databases
+start again with it, app VMs are gone until the next deploy. So every host agent update would take all
+apps offline.
+
+```
+today:  host agent closes ──► all VMs stop
+after:  host agent closes ──► VMs keep serving ──► host agent starts ──► takes them over again
+```
+
+| # | Item | Mark | Code |
+|---|---|---|---|
+| 1 | **Leave VMs running** when the host agent stops or crashes (today: `shutdown_all`, and `kill_on_drop` on the Firecracker process) | 🔵 | `hostagent/main.rs`, `state.rs`; `firecracker/vm.rs` |
+| 2 | **Save every VM,** not only durable ones: request, process id and its start time, socket, index, tap, links | 🔵 | `hostagent/specs.rs` |
+| 3 | **Take running VMs over on start:** check that the process really is ours, reconnect to its socket, watch it without being its parent (pidfd). Today they are stopped as orphans | 🔵 | `firecracker` (`find_orphans`), `state.rs` |
+| 4 | **Keep the firewall links:** compare the rules with the saved ones, instead of emptying `CA-LINKS` on start | 🔵 | `network` |
+| 5 | **Start apps again after a reboot or power cut,** from their saved disk, after their databases. Today only durable VMs come back | 🔵 | `state.rs`; `reconcile.rs` waits for them before it marks a deployment `failed` |
+| 6 | **systemd services** for the host agent and the control plane, so no terminal is needed. Restarting the host agent's service must not stop the VMs (`KillMode=process`, or a scope per VM). The dev scripts stay | 🔵 | `deploy/*.service` |
+| 7 | **Kill switch: a command that stops all running VMs,** because Ctrl-C no longer does. Apps and workers are killed at once; databases, the storage VM and apps with a volume shut down cleanly. Databases and the storage VM are marked `stopped` *before* they are stopped, so reconcile does not start them again (as with `removing` today). Data, passwords and IPs are kept. A database starts again only with the next deploy of its project, the storage VM with the next deploy of a project that has a bucket; not when the host agent or the machine restarts. It does not block new deploys | 🔵 | host agent route; `cli`; `db.rs`, `dbvm.rs`, `storage.rs`, `reconcile.rs` |
+
+**Still not possible while the host agent is down:** deploys, and restarting a VM that crashes. Both
+continue when it is back. Builds and backups that were running are cleaned up as today.
+
+**Tests:**
+- Unit: saved details are read back; a process id that now belongs to another program is not taken over.
+- Manual (`phase_Tests/Phase_2_Round_4.md`, with tick boxes):
+  - an app answers all the time while the host agent is stopped and started, also after `kill -9`;
+  - afterwards logs, deploy, stop and delete still work for that VM, and its database link too;
+  - a VM that crashed while the host agent was down is started again when it is back;
+  - after a reboot, apps and databases come back without a deploy;
+  - after the kill switch nothing comes back, also while reconcile runs again and again and after a
+    host agent restart; a deploy then starts that project's database with its data, and no other's.
+
+**Affects later phases:** the jailer (Phase 5) starts Firecracker in another way, so taking VMs over
+must be checked again there.
+
+### Round 5 (planned, not built): apps that call each other
+
+Asked for on 2026-12-20: synchronous API calls between app VMs, not only through a queue. Done before
+Phase 3, because env vars, rollback, the plan file and the proxy must then work per app.
+
+```
+resizer ──► http://subtitles.internal:9000 ──► fixed virtual IP ──► the current VM of "subtitles"
+```
+
+| # | Item | Mark |
+|---|---|---|
+| 1 | **Several apps per project,** each with its own code, deploys, logs and size. An existing project becomes a project with one app; its commands stay the same | 🟢 |
+| 2 | **Shared services, chosen per app:** the apps of a project can share its databases and its bucket, and the customer chooses which app may use which (decided on 2026-12-20). Example: the workers `resizer` and `tagger` use the bucket, `frontend` does not. An app without access gets no env vars for that service and no link to its VM, so it can't connect at all. Each app has its own key or password, so access can be taken away from one app without changing the others. When nothing was chosen, an app gets what its code needs (found by the analyzer, as today): the project's existing database or bucket, or a new one if there is none yet. The customer's own choice wins | 🟢 / 🔵 |
+| 3 | **Internal apps:** a port and a health check, but never a public address | 🟢 / 🔵 |
+| 4 | **A fixed name per app:** `<app>.internal` → a virtual IP that the host forwards (DNAT) to the current VM; switched when a new version is healthy | 🔵 |
+| 5 | **Connections:** who may call whom. Each opens one link (2B); everything else stays blocked. Stored as app → app, never as IPs, so it still works with several hosts | 🔵 |
+| 6 | **The address as an env var,** e.g. `SUBTITLES_URL` | 🟢 |
+| 7 | **Clear connection errors:** when an app calls another one without a declared connection, say so ("`web` tried to call `subtitles`, but no connection is declared"), in `ca status` and the logs. Today a blocked call only looks like a timeout | 🔵 |
+| 8 | **Project names unique per customer,** not on the whole platform, so two customers can both have a `shop`. Needs a migration: the name is the primary key of `projects`, and VM, volume, bucket, backup and secret names are made from it. Existing data must stay reachable. Done here because item 1 changes the same tables | 🟢 / 🔵 |
+| 9 | **`AGENTS.md` for the customer's agent:** the rules for building microservices here (below). The MCP instructions get the short version. Updated in every phase, like `feature.md` | 🟢 |
+| 10 | **CLI, MCP, an example, tests and `phase_Tests/Phase_2_Round_5.md`** | 🟢 / 🔵 |
+
+**Rules `AGENTS.md` starts with:**
+- Listen on `0.0.0.0` and the port in `PORT`, not on `127.0.0.1`.
+- Keep no files on the app's disk: it is replaced on every deploy. Use the bucket, or an app volume.
+- Read addresses and passwords from env vars; never write them in code.
+- Call other apps by their name, never by IP, and declare every connection.
+- Put a timeout and a retry on every call; a call may arrive twice, so make repeating it harmless.
+- Keep database changes compatible with the old version: both run for a moment during a deploy.
+- On a failure, read `error_code`, then the logs, then fix. Don't deploy the same thing again.
+
+The virtual IPs and links must survive a host agent restart, like everything in round 4.
+
+Callers need a timeout and a retry: a call that is open while the old VM is stopped is cut off
+(graceful shutdown comes after all phases, see "Later"). The commands' names are not decided yet.
 
 ---
 
@@ -356,7 +449,7 @@ by GB (Phase 8). If that one VM is down, no project on the host can reach its fi
 | 2 | **Remote MCP** (Streamable HTTP) at `/mcp` on the control plane; every CLI command is a tool (`deploy`, `up`, `plan`, `logs`, `env`, `services`, `domain`, `job`, `bucket`, `server`, `rollback` …); each takes `execution_key`. Bearer token until Phase 6 | 🟢 | `crates/mcp` becomes a library used by stdio `ca-mcp` and the `/mcp` route (moving to the official `rmcp` SDK) |
 | 3 | **Structured errors:** `{code, stage, message, hint, log_tail}`, e.g. `ModuleNotFoundError` → "add X to requirements.txt"; "database starting" → `retry_after` | 🟢 | `api/src/hints.rs` (pattern table over build and runtime logs) |
 | 4 | **A2A 1.0** endpoint (`SendMessage`, `GetTask`, `CancelTask`), with every MCP tool as a skill and `/.well-known/agent-card.json` | 🟢 | `api/src/a2a.rs`; tasks = the existing jobs |
-| 5 | **Discovery:** `AGENTS.md`, `llms.txt`, MCP server card, agent skill files for Claude Code, Cursor and Codex | 🟢 | `docs/agents/`, served by the API |
+| 5 | **Discovery:** `AGENTS.md` (written in Phase 2, round 5; served here), `llms.txt`, MCP server card, agent skill files for Claude Code, Cursor and Codex | 🟢 | `docs/agents/`, served by the API |
 
 ---
 
@@ -384,6 +477,24 @@ Database VMs hold user data, so this must be done before any outside user gets a
 | 5 | **Object storage:** moved to Phase 2, round 3 | — | — |
 | 6 | **More languages:** runtime images and build recipes for Go, Rust, Ruby, PHP, Java (JVM), .NET, Elixir | 🔵 | `images/`; `analyzer` detection per language |
 | 7 | **Recipe catalogue:** a recipe = detection rules + image + build/start commands + a test app. `ca recipes search`. Start with ~20 verified recipes (Next.js, Vite, Express, NestJS, FastAPI, Django, Flask, Rails, Laravel, Spring Boot, Go net/http, Axum, Phoenix, ASP.NET, static …), each with a fixture and a real-VM test | 🟣 | `recipes/*.toml`; the analyzer loads recipes instead of hard-coded rules |
+| 8 | **Roles:** viewer, developer, owner (table below), for a workspace or for one project | 🟢 | `auth.rs`; a check on every route |
+| 9 | **Invitations:** invite by email with a role, accept, change the role, remove. Removing ends access at once, also for that person's agent and tokens | 🟢 (🟠 email) | tables `members`, `invitations`; routes, CLI, MCP |
+| 10 | **Sharing one project:** give another user access to one project, without the rest of the workspace. It shows up next to their own projects. Their agent has their rights and never more. The owner pays for what runs in it (Phase 8) | 🟢 | `members` with an optional project |
+| 11 | **History:** who (person or agent) deployed, changed, shared or deleted what, and when. Also says who cancelled a waiting deploy with a newer one | 🟢 | table `audit_log`; `ca history NAME` |
+
+| | Viewer | Developer | Owner |
+|---|---|---|---|
+| See status and logs | yes | yes | yes |
+| Deploy, change settings | no | yes | yes |
+| Delete the project or its data | no | no | yes |
+| Invite and remove people | no | no | yes |
+
+A developer can reach the project's data: they can deploy code that reads the database, even though the
+API never shows the password. The invitation must say so. Handing a project over to another user for
+good is not planned yet.
+
+**Tests for 8 to 11:** every route with every role; a person with one shared project sees no other;
+access ends at once after removal; the history has an entry for every change.
 
 ---
 
@@ -395,6 +506,8 @@ Database VMs hold user data, so this must be done before any outside user gets a
 | 2 | **Multiple hosts:** host agents register and heartbeat with free CPU and RAM; the scheduler bin-packs; database VMs stay on their volume's host | 🟢 (two host agents on one machine) / 🟠 real servers | `scheduler`; table `hosts` (exists) |
 | 3 | **Regions:** `region` on hosts and projects, chosen automatically (default `us`) | 🟠 servers in two regions | `scheduler` |
 | 4 | **CDN:** cache headers + a caching proxy for static sites and public buckets; or a provider in front | 🟢 proxy / 🟠 provider | `crates/edge` |
+| 5 | **Private network between hosts:** encrypted (e.g. WireGuard), with a different VM address range per host. Links and `<app>.internal` work across hosts; a project's apps and databases stay in one region | 🟠 several servers | `network`; `hostagent` |
+| 6 | **Several control planes:** jobs get a lease that is renewed (today a starting instance re-queues every running job), the storage lock moves to Postgres, one instance at a time runs reconcile and backups; the same secret key on all, a load balancer in front | 🟢 | `jobs.rs`, `storage.rs`, `reconcile.rs`, `backups.rs` |
 
 ---
 
@@ -411,9 +524,10 @@ Database VMs hold user data, so this must be done before any outside user gets a
 
 ## Later
 
-- **Graceful shutdown:** on a deploy, ask the old app to stop (SIGTERM) and let it finish its open
+- **Graceful shutdown** (to-do, only after all phases are done; decided 2026-12-20): on a deploy, ask the old app to stop (SIGTERM) and let it finish its open
   requests for up to ~30 s before its VM is removed; keep its database links until then. Today the old
   VM is stopped at once. Most useful together with the edge proxy (Phase 3, item 7).
+- **Backups of bucket files:** copy bucket by bucket, so one project's files can be restored alone.
 - Database replication and failover, point-in-time restore (WAL-G to S3).
 - Dashboard (Next.js).
 - Auth service for deployed apps (an OIDC issuer per project).
@@ -432,9 +546,10 @@ Database VMs hold user data, so this must be done before any outside user gets a
          └─ readiness checks are reused for database readiness (2)
 ```
 
-Inside Phase 2: round 1 ✅ (Postgres, Valkey) → round 2 built, being checked (MySQL, MongoDB apps,
-backups, app volumes, app size) → **round 3 next (blob storage)** → Phase 3. Round 3 reuses durable
-VMs, volumes, links and secrets from round 1; its browser links become public with Phase 3's proxy.
+Inside Phase 2: round 1 ✅ (Postgres, Valkey) → round 2 ✅ (MySQL, MongoDB apps, backups, app volumes,
+app size) → **round 3 built, checks to be run (blob storage)** → round 4
+planned (VMs that survive restarts) → round 5 planned (apps that call each other) → Phase 3. Round 3 reuses durable VMs,
+volumes, links and secrets from round 1; its browser links become public with Phase 3's proxy.
 
 If you want to put something in front of outside users sooner, swap 5 and 4: isolation first.
 
@@ -445,7 +560,10 @@ If you want to put something in front of outside users sooner, swap 5 and 4: iso
 - **Memory:** a database VM needs about 200–500 MiB idle, so plan RAM per host. `shared` mode
   stays for the free tier.
 - **Data loss** is the worst failure a host can have. Backups exist (2G) but automatic ones are off
-  by default, so until they are switched on, users must make them by hand.
+  by default, so until they are switched on, users must make them by hand. Files in buckets are not
+  backed up at all yet.
+- **Shared storage VM:** it holds the files of every project on the host. While it is down, none of
+  them can read or write files.
 - **One host has no redundancy** until Phase 7, and no database failover until "Later".
 - **Firecracker testing:** everything marked 🔵 needs your sudo runs. Each phase's
   `phase_Tests` guide lists them.

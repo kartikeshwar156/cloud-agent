@@ -16,6 +16,7 @@ of one of these, made fresh on every boot:
 | `mysql84` | MySQL 8.4 LTS from repo.mysql.com, `/usr/local/bin/ca-mysql` | MySQL VMs (Phase 2) |
 | `ferretdb2` | FerretDB 2, PostgreSQL 17 and the DocumentDB extension, `/usr/local/bin/ca-ferretdb` | VMs for MongoDB apps (Phase 2) |
 | `valkey9` | Valkey 9 built from source (the newest 9.x tag), `/usr/local/bin/ca-valkey` | Redis-compatible VMs (Phase 2) |
+| `garage2` | Garage 2.6.0, the official binary, `/usr/local/bin/ca-garage` | the storage VM with every project's bucket (Phase 2, round 3) |
 
 ```bash
 sudo images/build-runtime.sh python312
@@ -24,6 +25,7 @@ sudo images/build-runtime.sh postgres18
 sudo images/build-runtime.sh valkey9
 sudo images/build-runtime.sh mysql84
 sudo images/build-runtime.sh ferretdb2
+sudo images/build-runtime.sh garage2
 /sbin/debugfs -R 'cat /etc/cloud-agent-runtime' /var/lib/cloud-agent/images/postgres18.ext4
 ```
 
@@ -50,6 +52,17 @@ a second drive and mounted at `/var/lib/ca-data` (by its filesystem UUID, so the
 - `ca-ferretdb`: starts Postgres (only reachable inside the VM) with the DocumentDB extension, sets
   the user's password, then starts FerretDB on port 27017. The FerretDB and DocumentDB versions
   in `build-runtime.sh` belong together; change both (`FERRETDB_VERSION`, `DOCUMENTDB_VERSION`).
+
+## Storage VM
+
+`ca-garage.sh` is the start script of `garage2`. There is one such VM per host, `ca-storage`, for all
+projects. It writes Garage's config, starts it as a single server with its files and metadata on the
+volume, and creates `/run/ca-ready` once Garage says it is healthy. App VMs reach the S3 API (port
+3900) over a link; the admin API (port 3903) is only for the control plane. The build prints the
+binary's SHA-256; set `GARAGE_SHA256` to make the build refuse any other file, and `GARAGE_VERSION` to
+choose another version. Garage is AGPL: we run it unmodified.
+
+## Licenses
 
 Real MongoDB and Redis are not offered as services, because of their licenses (SSPL, RSAL).
 Valkey (BSD) replaces Redis; FerretDB on Postgres (Apache 2.0) replaces MongoDB.

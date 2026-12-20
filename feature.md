@@ -5,7 +5,7 @@ Updated after every phase. Each section lists what that phase added; together th
 what cloud-agent can do today. Full plan: Notes/Phase_Based_Plan.md. Manual checks for each
 phase: phase_Tests/.
 
-Last updated: Phase 2, round 2 (branch phase-2-round-2)
+Last updated: Phase 2, round 3 (branch phase-2-round-3; manual checks still to be run)
 
 
 ## In the code today (summary)
@@ -15,6 +15,7 @@ Languages and images
 - Runtime images python312 (Python 3.12) and node22 (Node 22).
 - Database images postgres18 (PostgreSQL 18 + pgvector), valkey9 (Valkey 9), mysql84
   (MySQL 8.4) and ferretdb2 (FerretDB 2, for MongoDB apps).
+- Storage image garage2 (Garage 2.6, S3-compatible).
 
 Deploying
 - Analyze a repo: runtime, start command, port, build command, which services it needs.
@@ -44,6 +45,16 @@ Databases
 - Reconcile creates a missing database VM again on its volume and IP (not one that is being deleted).
 - Optional: the Phase 1 shared Postgres server (CA_SERVICES_MODE=shared).
 
+File storage (blob storage)
+- A private S3-compatible bucket per project for photos and uploads, made automatically when the
+  app uses an S3 library (boto3, @aws-sdk/client-s3, ...), or with `ca storage NAME add`.
+- The app gets S3_ENDPOINT, S3_BUCKET, its key and the AWS_* names; S3 libraries need no settings.
+- Upload and download links: the browser sends and loads files directly, not through the app.
+- A size limit per project (1 GB; `ca storage NAME add --limit 5G`), changed without a redeploy.
+- A project's key opens only its own bucket; a project without a bucket can't reach the storage.
+- One storage VM for all projects, started for the first bucket, removed after the last one.
+- Files survive redeploys, crashes and restarts, and are deleted only with --delete-data.
+
 Backups
 - By hand: `ca backups NAME create`, for databases and app volumes; kept for 7 days.
 - Automatic daily backups are built but off by default (a premium feature later).
@@ -67,12 +78,12 @@ Infrastructure
 
 Interfaces
 - CLI `ca`: analyze, create, deploy, deployments, status, logs, stop, services, volume,
-  backups, delete, projects.
-- MCP server (stdio), 16 tools, so Claude Code can deploy and manage databases and backups.
+  storage, backups, delete, projects.
+- MCP server (stdio), 18 tools, so Claude Code can deploy and manage databases, storage and backups.
 - Optional shared API token.
 
-Not yet: blob storage (next: round 3), backups on another machine, source uploads, domains/TLS, accounts, billing (see the end
-of this file).
+Not yet: file links that work from the internet, backups of stored files, backups on another
+machine, source uploads, domains/TLS, accounts, billing (see the end of this file).
 
 
 ## Concepts and technologies used
@@ -190,9 +201,24 @@ Databases for apps
 - Shared mode (CA_SERVICES_MODE=shared): a separate role and database per project on one
   shared Postgres server, the Phase 1 way.
 
+File storage
+- Object (blob) storage: files are kept by name in a bucket and read over HTTP, and the database
+  stores only the name. The app VM keeps no files, so it can be replaced at any time.
+- S3 API: the interface Amazon made and most storage services copy, so normal S3 libraries work.
+- Garage: an open-source S3 server; we run it unmodified (AGPL) and control it over its admin API.
+- Shared service, separated by keys: all buckets are in one VM (a bucket costs almost nothing, a VM
+  costs memory), and each project's key opens only its own bucket.
+- Presigned URLs (upload/download links): the app signs an address for one file and a few minutes
+  with its key; the browser uses it directly and never sees the key.
+- AWS Signature Version 4: every S3 request is signed with HMAC-SHA256; ca-api signs its own requests
+  to empty a bucket before deleting it.
+- CORS: each bucket tells browsers that pages from other addresses may use its links.
+- Quota: Garage itself refuses an upload that would go over the project's limit.
+
 Testing
 - Unit tests per crate plus control-plane tests against a fake host agent (simulates builds,
-  boots, health results, volumes, backups, durable VMs, missing images and failures) and a scratch
+  boots, health results, volumes, backups, durable VMs, missing images and failures), a fake
+  Garage, and a scratch
   Postgres database.
 
 
@@ -443,14 +469,75 @@ Changes to earlier behaviour
 
 
 ------------------------------------------------------------------
+Phase 2, round 3: blob storage (built 2026-12-20, manual checks to be run)
+------------------------------------------------------------------
+
+The storage VM
+- Garage 2.6.0 (S3-compatible) in one durable VM per host, ca-storage: 512 MB, 1 CPU, a 20 GB sparse
+  volume (CA_STORAGE_VOLUME_MIB; a larger value grows it).
+- Started for the first bucket, removed with the last one in use. Its volume stays while it holds
+  files that were kept.
+- Reconcile creates it again on its volume and IP if it is lost, and removes it if no project
+  uses it any more (migration 0006, table storage_nodes).
+  A VM with the same name is only created once the old one is completely gone (the host agent waits).
+
+Buckets
+- One per project, app-<project>-files, private, with a key that opens only this bucket. The key is
+  stored encrypted and is never shown by the API.
+- A redeploy finds the same bucket and key again.
+- Size limit CA_STORAGE_LIMIT_MIB (1024) for a new bucket; `--limit` changes it at once.
+- Browsers may use the links from any site (CORS); without a valid link they get nothing.
+
+What the app gets
+- S3_ENDPOINT, S3_PUBLIC_ENDPOINT, S3_REGION, S3_BUCKET, S3_ACCESS_KEY_ID, S3_SECRET_ACCESS_KEY,
+  and AWS_ENDPOINT_URL_S3, AWS_REGION, AWS_DEFAULT_REGION, AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY.
+- Links are made with S3_PUBLIC_ENDPOINT. It is the storage VM's address, reachable from this machine
+  only, until CA_STORAGE_PUBLIC_URL points to a proxy (Phase 3).
+
+Network
+- App VMs of projects with a bucket reach port 3900 (S3) only; the admin port 3903 is for the
+  control plane alone.
+
+Removing
+- `ca storage NAME remove`: the app loses access at once; files and key are kept, and adding storage
+  again brings them back. With --delete-data --confirm the files, bucket and key are deleted.
+- `ca delete NAME` works the same way.
+
+Interfaces
+- `ca storage NAME [add --limit 5G | show | remove [--delete-data --confirm]]`
+- REST: GET, PUT and DELETE /projects/{name}/storage.
+- MCP tools add_storage, get_storage (18 tools).
+
+Example
+- python-photos: photos go from the browser straight to the bucket; Postgres keeps only their names.
+
+Changes to earlier behaviour
+- Apps that use an S3 library used to deploy with their storage "pending"; now they get a bucket, so
+  the image garage2 must be built.
+
+Limits
+- `ca backups` does not include the files in buckets.
+- While the storage VM is down, no project on the host can reach its files.
+
+- 88 automated tests (31 control-plane). They use a fake Garage; the first run with a real one is in
+  phase_Tests/Phase_2_Round_3.md.
+
+
+------------------------------------------------------------------
 Not built yet (next phases)
 ------------------------------------------------------------------
 
-- Phase 2, round 3 (next): blob storage for uploads (S3-compatible), a private bucket per project.
-- Graceful shutdown: let the old app finish its requests before its VM is stopped.
+- Backups of the files in buckets, one project at a time.
+- Phase 2, round 4: VMs keep running when the host agent stops, and apps start again after a reboot
+  (today: stopping the host agent stops every VM, and only databases come back).
+- Phase 2, round 5: several apps per project that call each other over a fixed internal name; clear
+  errors for undeclared connections; project names unique per customer; AGENTS.md with the rules for
+  customers' agents.
+- Graceful shutdown (after all phases): let the old app finish its requests before its VM is stopped.
 - Backups on another machine or in object storage (today: same host as the data).
 - Phase 3: source upload, no-op redeploys, plan file, rollback, env vars, edge proxy,
   custom domains.
 - Phase 4: OpenAPI, remote MCP, A2A.   Phase 5: jailer, vsock, exec.
-- Phase 6: accounts, OAuth, cron jobs, more languages, recipes.
+- Phase 6: accounts, OAuth, roles, invitations, sharing one project, history, cron jobs, more
+  languages, recipes.
 - Phase 7: sleep, multiple hosts, regions, CDN.   Phase 8: billing, plans, abuse controls.

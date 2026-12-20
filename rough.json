@@ -1,4 +1,1 @@
-vmssh root@172.16.5.2 'set -a; . /app/.cloud-agent.env; valkey-cli ping; valkey-cli --no-auth-warning -a "$CA_DB_PASSWORD" set greeting hello; valkey-cli --no-auth-warning -a "$CA_DB_PASSWORD" config get appendonly'
-
-vmssh root@72.16.5.2 'set -a; . /app/.cloud-agent.env; valkey-cli --no-auth-warning -a "$CA_DB_PASSWORD" get greeting'
-
+{"upload":"http://172.16.2.2:3900/app-photos-files/files/kei%20sha.jpeg?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=GK05f2ff0ee86ba321f76bbdfd%2F20261220%2Fus-east-1%2Fs3%2Faws4_request&X-Amz-Date=20261220T115303Z&X-Amz-Expires=600&X-Amz-SignedHeaders=host&X-Amz-Signature=11866c1325d1e40bc1ddf8a415f94123082ebbabc9e6b0e5b7ec8c5617eb57e5","download":"http://172.16.2.2:3900/app-photos-files/files/kei%20sha.jpeg?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=GK05f2ff0ee86ba321f76bbdfd%2F20261220%2Fus-east-1%2Fs3%2Faws4_request&X-Amz-Date=20261220T115303Z&X-Amz-Expires=600&X-Amz-SignedHeaders=host&X-Amz-Signature=155fad7aa3a98f382439c214e4cd8a496740cb187162dcc542881c32b1abf37c"}

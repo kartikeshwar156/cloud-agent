@@ -20,12 +20,13 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use proto::{error_code, CreateVmRequest, ServiceInfo, ServiceKind, ServiceStatus, VmInfo, VmLink, VolumeMount, VolumeRequest, WorkloadKind};
 use scheduler::Host;
+use services::storage::VM_ID;
 use services::vm::{Engine, DATA_MOUNT};
 use services::{random_hex, Provisioned as Shared, ServicesMode};
 
 use crate::db::{self, ServiceRow};
 use crate::error::Coded;
-use crate::{deploy, hostagent, secrets, AppState};
+use crate::{deploy, hostagent, secrets, storage, AppState};
 
 const PROBE_INTERVAL: Duration = Duration::from_millis(500);
 /// Console lines put in the error when a database VM does not become ready.
@@ -66,6 +67,9 @@ pub async fn provision(
     host: &Host,
     deployment: Option<&str>,
 ) -> Result<Provisioned> {
+    if kind == ServiceKind::ObjectStorage && st.cfg.services.mode == ServicesMode::Vm {
+        return storage::provision(st, project, host, None, deployment).await;
+    }
     let engine = services::vm::engine(kind).filter(|_| st.cfg.services.mode == ServicesMode::Vm);
     let Some(engine) = engine else {
         let shared = services::provision(kind, project, &st.cfg.services).await;
@@ -168,6 +172,21 @@ pub async fn ensure_vm(st: &AppState, project: &str, engine: &Engine, host: &Hos
 }
 
 pub async fn wait_ready(st: &AppState, project: &str, engine: &Engine, host: &Host, vm: &VmInfo) -> Result<()> {
+    let logs = format!("all in `ca services {project} logs {}`", engine.name);
+    let Err(msg) = wait_vm_ready(st, host, vm, "database VM", engine.image, &logs).await else { return Ok(()) };
+    let _ = db::set_service_status(&st.db, project, engine.kind, false, &msg).await;
+    Err(Coded::err(error_code::SERVICE_FAILED, msg))
+}
+
+/// Err: what it is waiting for, and the end of the VM's console.
+pub async fn wait_vm_ready(
+    st: &AppState,
+    host: &Host,
+    vm: &VmInfo,
+    what: &str,
+    image: &str,
+    logs: &str,
+) -> std::result::Result<(), String> {
     let deadline = Instant::now() + st.cfg.service_timeout;
     let mut last: String;
     loop {
@@ -179,15 +198,11 @@ pub async fn wait_ready(st: &AppState, project: &str, engine: &Engine, host: &Ho
         if Instant::now() >= deadline {
             let console = hostagent::logs(&st.http, &host.agent_url, &vm.id).await.map(|l| l.lines).unwrap_or_default();
             let tail = console[console.len().saturating_sub(ERROR_TAIL_LINES)..].join("\n");
-            let msg = format!(
-                "database VM {} ({}) was not ready within {}s: {last}\nlast console lines (all in `ca services {project} logs {}`):\n{tail}",
+            return Err(format!(
+                "{what} {} ({image}) was not ready within {}s: {last}\nlast console lines ({logs}):\n{tail}",
                 vm.id,
-                engine.image,
                 st.cfg.service_timeout.as_secs(),
-                engine.name,
-            );
-            let _ = db::set_service_status(&st.db, project, engine.kind, false, &msg).await;
-            return Err(Coded::err(error_code::SERVICE_FAILED, msg));
+            ));
         }
         tokio::time::sleep(PROBE_INTERVAL).await;
     }
@@ -251,6 +266,9 @@ pub async fn repair(st: &AppState, row: &ServiceRow, host: &Host) -> Result<bool
 /// Removes a project's service: its VM (it shuts down cleanly), and with `delete_data` also its
 /// volume and password. Without `delete_data` the next provision finds the data again.
 pub async fn remove(st: &AppState, row: &ServiceRow, delete_data: bool) -> Result<()> {
+    if row.mode == storage::MODE {
+        return storage::remove(st, row, delete_data).await;
+    }
     if let Some(vm_id) = &row.vm_id {
         db::mark_service_removing(&st.db, &row.project, &row.kind).await?;
         let agent = deploy::agent_url_for(st, row.host.as_deref()).await;
@@ -300,10 +318,16 @@ pub async fn info(st: &AppState, row: &ServiceRow) -> ServiceInfo {
                 Err(_) => "unknown (host agent unreachable)".to_string(),
             })
         }
+        (None, storage::MODE) => hostagent::get_vm(&st.http, &deploy::agent_url_for(st, row.host.as_deref()).await, VM_ID)
+            .await
+            .map_or(None, |vm| Some(vm.map_or("missing".into(), |vm| vm.state))),
         _ => None,
     };
     let connection = match (engine, &row.ip) {
         (Some(e), Some(ip)) if row.mode == "vm" => Some(e.masked_url(&row.project, ip)),
+        (None, Some(ip)) if row.mode == storage::MODE => {
+            Some(format!("http://{ip}:{}/{}", row.port.unwrap_or_default(), services::storage::bucket_name(&row.project)))
+        }
         _ => None,
     };
     ServiceInfo {
@@ -347,7 +371,7 @@ pub async fn wait_ready_again(st: &AppState, row: &ServiceRow) -> Result<()> {
     wait_ready(st, &row.project, &engine, &host, &vm).await
 }
 
-/// The host a project's database VMs and app volume are on. The app must run there too: links
+/// The host a project's database VMs, bucket and app volume are on. The app must run there too: links
 /// and disks are local.
 pub async fn host_of(st: &AppState, project: &str) -> Result<Option<String>> {
     if let Some(v) = db::get_app_volume(&st.db, project).await? {
@@ -357,5 +381,5 @@ pub async fn host_of(st: &AppState, project: &str) -> Result<Option<String>> {
         .await
         .context("reading the project's services")?
         .into_iter()
-        .find_map(|r| r.host.filter(|_| r.mode == "vm")))
+        .find_map(|r| r.host.filter(|_| r.mode == "vm" || r.mode == storage::MODE)))
 }
