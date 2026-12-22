@@ -7,8 +7,8 @@
 //!
 //! VMs can't reach each other, with one exception: a *link* lets one VM open TCP connections to
 //! one port of another (an app to its own database). Links live in their own chain,
-//! [`LINKS_CHAIN`], which is emptied whenever the host agent starts, so a link can never outlive
-//! the VMs it was made for.
+//! [`LINKS_CHAIN`]. VMs keep running while the host agent restarts, so the chain is never emptied:
+//! [`sync_links`] compares it with the links that should be there.
 //!
 //! Shells out to `ip` and `iptables` (requires root). Next step: `rtnetlink` + nftables.
 
@@ -55,7 +55,7 @@ pub async fn create_tap(cfg: &TapConfig) -> Result<()> {
 }
 
 pub async fn delete_tap(name: &str) -> Result<()> {
-    run("ip", &["link", "del", name]).await
+    run("ip", &["link", "del", name]).await.map(drop)
 }
 
 /// One-time host setup: IP forwarding, NAT to the internet, and tenant isolation.
@@ -84,7 +84,6 @@ pub async fn setup_host_networking(protected_ports: &[u16]) -> Result<()> {
     )
     .await?;
     let _ = run("iptables", &["-t", "filter", "-N", LINKS_CHAIN]).await; // fails if it exists
-    run("iptables", &["-t", "filter", "-F", LINKS_CHAIN]).await?; // links of VMs that are gone
     ensure_rule("filter", "FORWARD", &["-i", taps, "-o", taps, "-j", LINKS_CHAIN], true).await?;
     ensure_rule("filter", "FORWARD", &["-i", taps, "-o", iface, "-j", "ACCEPT"], false).await?;
     ensure_rule(
@@ -133,6 +132,45 @@ pub async fn revoke_link(from: &str, to: &str, port: u16) -> Result<()> {
     Ok(())
 }
 
+/// Makes [`LINKS_CHAIN`] hold exactly the links in `wanted` (from, to, port). Links that are there
+/// already are not touched, so connections of running VMs are not interrupted.
+pub async fn sync_links(wanted: &[Link]) -> Result<()> {
+    let rules = run("iptables", &["-t", "filter", "-S", LINKS_CHAIN]).await?;
+    let (stale, missing) = links_to_change(&rules, wanted);
+    for (from, to, port) in &stale {
+        revoke_link(from, to, *port).await?;
+    }
+    for (from, to, port) in &missing {
+        allow_link(from, to, *port).await?;
+    }
+    tracing::info!(kept = wanted.len() - missing.len(), added = missing.len(), removed = stale.len(), "VM-to-VM links checked");
+    Ok(())
+}
+
+/// (from tap, to tap, port)
+pub type Link = (String, String, u16);
+
+/// Compares the output of `iptables -S` with `wanted`: (rules to delete, links to add). A rule
+/// that is there twice is deleted once.
+fn links_to_change(rules: &str, wanted: &[Link]) -> (Vec<Link>, Vec<Link>) {
+    let mut missing: Vec<Link> = wanted.to_vec();
+    let mut stale = Vec::new();
+    for present in rules.lines().filter_map(link_in) {
+        match missing.iter().position(|w| *w == present) {
+            Some(i) => drop(missing.swap_remove(i)),
+            None => stale.push(present),
+        }
+    }
+    (stale, missing)
+}
+
+/// `-A CA-LINKS -i fc-tap4 -o fc-tap2 -p tcp -m tcp --dport 5432 ...`
+fn link_in(rule: &str) -> Option<Link> {
+    let words: Vec<&str> = rule.split_whitespace().collect();
+    let after = |flag: &str| words.iter().position(|w| *w == flag).and_then(|i| words.get(i + 1)).map(|w| w.to_string());
+    Some((after("-i")?, after("-o")?, after("--dport")?.parse().ok()?))
+}
+
 /// The rule of a link: new TCP connections from one tap to one port behind another.
 pub fn link_rule(from: &str, to: &str, port: u16) -> Vec<String> {
     [
@@ -166,10 +204,11 @@ async fn ensure_rule(table: &str, chain: &str, rule: &[&str], insert_first: bool
     }
     let mut add = vec!["-t", table, if insert_first { "-I" } else { "-A" }, chain];
     add.extend_from_slice(rule);
-    run("iptables", &add).await
+    run("iptables", &add).await.map(drop)
 }
 
-async fn run(cmd: &str, args: &[&str]) -> Result<()> {
+/// Returns what it printed.
+async fn run(cmd: &str, args: &[&str]) -> Result<String> {
     let out = Command::new(cmd)
         .args(args)
         .output()
@@ -182,7 +221,7 @@ async fn run(cmd: &str, args: &[&str]) -> Result<()> {
             String::from_utf8_lossy(&out.stderr).trim()
         );
     }
-    Ok(())
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
 #[cfg(test)]
@@ -207,6 +246,21 @@ mod tests {
             link_rule("fc-tap4", "fc-tap2", 5432).join(" "),
             "-i fc-tap4 -o fc-tap2 -p tcp --dport 5432 -m conntrack --ctstate NEW -j ACCEPT"
         );
+    }
+
+    #[test]
+    fn links_of_running_vms_stay_and_only_the_rest_changes() {
+        let rules = "-N CA-LINKS\n\
+            -A CA-LINKS -i fc-tap4 -o fc-tap2 -p tcp -m tcp --dport 5432 -m conntrack --ctstate NEW -j ACCEPT\n\
+            -A CA-LINKS -i fc-tap4 -o fc-tap2 -p tcp -m tcp --dport 5432 -m conntrack --ctstate NEW -j ACCEPT\n\
+            -A CA-LINKS -i fc-tap9 -o fc-tap2 -p tcp -m tcp --dport 5432 -m conntrack --ctstate NEW -j ACCEPT\n";
+        let link = |from: &str, to: &str, port| (from.to_string(), to.to_string(), port);
+        let wanted = [link("fc-tap4", "fc-tap2", 5432), link("fc-tap4", "fc-tap3", 6379)];
+        let (stale, missing) = links_to_change(rules, &wanted);
+        assert_eq!(stale, [link("fc-tap4", "fc-tap2", 5432), link("fc-tap9", "fc-tap2", 5432)], "the double and the old one");
+        assert_eq!(missing, [link("fc-tap4", "fc-tap3", 6379)]);
+        // What iptables prints for a rule of ours is read back as the same link.
+        assert_eq!(link_in(&link_rule("fc-tap4", "fc-tap2", 5432).join(" ")), Some(link("fc-tap4", "fc-tap2", 5432)));
     }
 
     #[test]

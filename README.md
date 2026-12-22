@@ -103,7 +103,13 @@ sudo images/build-runtime.sh node22
 It uses `~/Desktop/FireCracker_Learning/{firecracker, vmlinux-*, *.ext4}` (override with
 `FC_DIR=...`). Your `ubuntu-24.04.ext4` is only ever copied, never changed. On start it enables IP
 forwarding and adds iptables rules for NAT and for blocking VM-to-VM traffic, the same things your
-manual script did. Ctrl-C stops all VMs and removes their tap devices.
+manual script did.
+
+Ctrl-C ends only the host agent. The VMs keep running, and the next host agent takes them over. To stop
+all VMs use `ca stop-all --confirm` (data is kept; a project starts again with its next deploy).
+
+To run without terminals, install both programs as systemd services: `./scripts/install-services.sh`.
+They start with the machine, and updating them interrupts no app.
 
 Test it on its own:
 
@@ -267,9 +273,10 @@ The phase plan is in `Notes/Phase_Based_Plan.md`; each finished phase has manual
   volumes, links, encrypted secrets, repair.
 - Phase 2 (round 2) ✅ MySQL 8.4, FerretDB 2 (MongoDB apps), backups and restore, app volumes, resizing,
   memory and CPUs per app, out-of-memory messages.
-- Phase 2 (round 3), built, manual checks to be run: blob storage (S3-compatible, Garage), a private
+- Phase 2 (round 3) ✅ blob storage (S3-compatible, Garage), a private
   bucket per project, upload and download links, size limits.
-- Phase 2 (round 4), planned: VMs that keep running when the host agent restarts.
+- Phase 2 (round 4), built, manual checks to be run: VMs that keep running when the host agent restarts,
+  apps that start again after a reboot, systemd services, a kill switch (`ca stop-all`).
 - Phase 2 (round 5), planned: several apps per project that call each other by a fixed name.
 - Phases 3-8: real deploys (upload, zero downtime, domains), agent interface (OpenAPI, remote MCP),
   isolation (jailer, vsock), platform (accounts, cron), scale, business.

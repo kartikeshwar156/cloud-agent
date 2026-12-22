@@ -307,9 +307,97 @@ sudo ls /var/lib/cloud-agent/volumes/
 - The request signing gives the same signatures as the examples in AWS's documentation.
 - The real `boto3` reads the injected variables and makes correct links with the example's settings.
 
-**Not checked: the real Garage.** It was not run while building this, so your checks 2 and 4 are its
-first real start. The calls were written from Garage 2.6's published API and source code. If check 4
-fails, the error shows the end of the storage VM's console; send me that.
+The real Garage was not run while building this; checks 2 and 4 were its first real start (2026-12-20),
+and they passed.
+
+---
+
+## What we learned from the fixes
+
+Two bugs were fixed around this round. They looked different, but both come from the same mistake:
+**one part was still removing a VM while another part already took it for gone.**
+
+### Fix 1: a deleted database came back
+
+Found in check 14 of round 2, fixed just before this round.
+
+```
+ you: ca delete docs --delete-data        reconcile (every 30 s)
+ ─────────────────────────────────        ──────────────────────
+ 1. database VM is shutting down
+                                          2. "docs-mongo should exist, but
+                                              it is missing" → creates it again
+ 3. delete the volume
+    → refused: a VM is using it ✗
+```
+
+**Cause:** the control plane's database still said "docs has a database". Reconcile could not tell
+*being deleted* from *lost*.
+
+**Fix:** write down the intention **first**, then act. The row gets the status `removing` before the VM
+is touched, and reconcile leaves such a row alone.
+
+```
+ before:   stop VM ────────────► delete volume ──► delete row
+                    ▲ reconcile sees "missing"
+
+ after:    mark "removing" ──► stop VM ──► delete volume ──► delete row
+                               ▲ reconcile sees "removing" and does nothing
+```
+
+### Fix 2: the storage VM came back without its network
+
+Found in check 10 of this round. After `curl -X DELETE …/vms/ca-storage`, `ca vms` said `running`, but
+nothing could reach the VM.
+
+```
+ time  old ca-storage (being deleted)        new ca-storage (made by reconcile)
+ ────  ────────────────────────────────      ──────────────────────────────────
+  1    off the list, name and IP "free"
+  2    still shutting down …                 created: fc-tap2, folder, saved details
+  3    ended; clean-up deletes
+       fc-tap2, folder, saved details ─────► these were the NEW VM's ✗
+  4                                          runs, but has no network cable
+```
+
+**Cause:** both VMs use the same names on purpose (same name, same IP, same volume). The host agent gave
+the names back at step 1, while the old VM still needed them. It is like a hotel that calls a room free
+while the guest is still packing: the cleaner then clears out the next guest's things.
+
+**Fix:** the names are given back **last**.
+
+```
+ DELETE ─► mark "being removed" ─► shut down ─► delete cable, folder, details ─► take the mark away
+           └───────────── name, IP and volume stay reserved ──────────────────┘        │
+                                                                                       ▼
+           create the same VM again: waits here ······························► starts
+```
+
+### The two marks are not the same
+
+| | `removing` (fix 1) | "being removed" (fix 2) |
+|---|---|---|
+| Who keeps it | control plane, in its database | host agent, in its memory |
+| Question it answers | *Should* this VM exist? | Is the old VM *really gone*? |
+| Effect | reconcile does **not** create it again | creating it again **waits** a moment |
+| How long | until the service's row is deleted | until the clean-up is done |
+
+### Rules we follow from now on
+
+1. **Mark first, then act.** Anything that repairs things by itself must be able to see that something
+   is missing on purpose.
+2. **Give names back last.** A name, IP or volume is free only when nothing of the old owner is left.
+3. **"Running" is not "reachable".** The process ran, but its network was gone. Check the way a user
+   would: open the port.
+4. **What is started must be finished.** The clean-up runs on its own, so a caller that hangs up can't
+   leave it half done.
+5. **Bugs like this depend on timing.** Both tests therefore hold the delete open on purpose and look at
+   what happens meanwhile. Each was seen to fail without its fix.
+6. **Manual checks on real VMs find what fakes can't.** The automated tests passed before both bugs were
+   found: the fake host agent removes a VM in no time.
+
+Round 4 uses rules 1 and 2 again: the kill switch marks the databases `stopped` before it stops them,
+and a VM's saved details are deleted before the VM is shut down.
 
 ---
 
@@ -331,15 +419,15 @@ fails, the error shows the end of the storage VM's console; send me that.
 
 ## Summary
 
-- [ ] 1. Automated tests and clippy pass
-- [ ] 2. `garage2` image built
-- [ ] 3. Seven images, migration 6
-- [ ] 4. The photo app gets a bucket by itself
-- [ ] 5. Files survive a redeploy
-- [ ] 6. Upload in the browser, straight to the bucket
-- [ ] 7. A link opens one file only
-- [ ] 8. Projects can't reach each other's files
-- [ ] 9. The size limit works
-- [ ] 10. Files survive a crash, a lost VM and a host agent restart
-- [ ] 11. Removing keeps the files unless asked; the last bucket removes the VM
-- [ ] 12. MCP: storage from Claude Code
+- [x] 1. Automated tests and clippy pass
+- [x] 2. `garage2` image built
+- [x] 3. Seven images, migration 6
+- [x] 4. The photo app gets a bucket by itself
+- [x] 5. Files survive a redeploy
+- [x] 6. Upload in the browser, straight to the bucket
+- [x] 7. A link opens one file only
+- [x] 8. Projects can't reach each other's files
+- [x] 9. The size limit works
+- [x] 10. Files survive a crash, a lost VM and a host agent restart
+- [x] 11. Removing keeps the files unless asked; the last bucket removes the VM
+- [x] 12. MCP: storage from Claude Code

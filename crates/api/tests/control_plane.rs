@@ -16,7 +16,7 @@ use axum::routing::{any, delete, get, post};
 use axum::{Json, Router};
 use proto::{
     BackupInfo, BuildRequest, BuildResult, CreateBackupRequest, CreateVmRequest, LogsResponse, ReadyResponse,
-    ResizeVolumeRequest, RestoreResult, VmInfo, VolumeInfo, VolumeRequest, WorkloadKind,
+    ResizeVolumeRequest, RestoreResult, StopAllResult, VmInfo, VolumeInfo, VolumeRequest, WorkloadKind,
 };
 use serde_json::{json, Value};
 use sqlx::{Connection, PgConnection};
@@ -293,6 +293,14 @@ async fn spawn_fake_hostagent() -> (String, FakeState) {
                     hold.notified().await;
                 }
                 StatusCode::NO_CONTENT
+            }),
+        )
+        .route(
+            "/admin/stop-all",
+            post(|State(f): State<FakeState>| async move {
+                let mut f = f.lock().unwrap();
+                let stopped = std::mem::take(&mut f.vms).into_keys().collect();
+                Json(StopAllResult { stopped, ..Default::default() })
             }),
         )
         .route(
@@ -1898,4 +1906,116 @@ async fn a_missing_storage_image_fails_the_deploy_with_what_to_do() {
     assert!(d["error"].as_str().unwrap().contains("build-runtime.sh garage2"), "{d}");
     // Nothing was started, so the project can be deleted.
     assert_eq!(h.delete("/projects/photos?delete_data=true").await.0, StatusCode::NO_CONTENT);
+}
+
+// ---------------------------------------------------------------- round 4
+
+#[tokio::test]
+async fn the_kill_switch_stops_everything_until_the_next_deploy() {
+    let Some(h) = harness_vm(2).await else { return };
+    let mut first = BTreeMap::new();
+    for p in ["shop", "blog"] {
+        h.create(p, "python-fastapi-postgres").await;
+        let id = h.deploy(p).await;
+        assert_eq!(h.wait_settled(p, &id).await["status"], "running");
+        first.insert(p, id);
+    }
+    let before = h.fake.lock().unwrap().vms["shop-postgres"].clone();
+    // A third app is being deployed; it would wait for its health check.
+    h.create_hello("slow").await;
+    h.fake.lock().unwrap().ready = ReadyMode::Never;
+    let slow = h.deploy("slow").await;
+    for _ in 0..100 {
+        if h.fake.lock().unwrap().vms.contains_key(&slow) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    let (s, r) = h.post("/admin/stop-all", json!({})).await;
+    assert_eq!(s, StatusCode::OK, "{r}");
+    assert_eq!(r["cancelled_deploys"], json!([slow]));
+    assert_eq!(r["stopped"].as_array().unwrap().len(), 6, "3 apps and their databases: {r}");
+    h.fake.lock().unwrap().ready = ReadyMode::Ready;
+    assert_eq!(h.wait_settled("slow", &slow).await["status"], "cancelled");
+    for p in ["shop", "blog"] {
+        let (_, v) = h.get(&format!("/projects/{p}")).await;
+        assert!(v["deployment"].is_null(), "{v}");
+        assert_eq!(h.get(&format!("/projects/{p}/deployments/{}", first[p])).await.1["status"], "stopped");
+        let (_, svc) = h.get(&format!("/projects/{p}/services/postgres")).await;
+        assert_eq!((&svc["state"], &svc["ready"]), (&json!("stopped"), &json!(false)), "{svc}");
+    }
+
+    // Nothing comes back by itself, however often reconcile runs, or after a restart.
+    for _ in 0..3 {
+        let (_, r) = h.post("/admin/reconcile", json!({})).await;
+        assert_eq!((&r["repaired"], &r["lost"]), (&json!([]), &json!([])), "{r}");
+    }
+    let (_, again) = serve(config_vm(&h.db_url, &h.fake_url, 1)).await;
+    drop(again);
+    {
+        let f = h.fake.lock().unwrap();
+        assert!(f.vms.is_empty(), "{:?}", f.vms.keys());
+        assert_eq!(f.volumes.len(), 3, "the data is kept");
+    }
+
+    // A deploy starts its own project's database again, and no other.
+    let url = h.fake.lock().unwrap().create_req(&first["shop"]).env["DATABASE_URL"].clone();
+    let id = h.deploy("shop").await;
+    assert_eq!(h.wait_settled("shop", &id).await["status"], "running");
+    {
+        let f = h.fake.lock().unwrap();
+        assert_eq!(f.vms.keys().collect::<Vec<_>>(), [&id, "shop-postgres"]);
+        assert_eq!(f.create_req("shop-postgres").volumes[0].volume, "shop-postgres");
+        assert_eq!(f.create_req("shop-postgres").index, Some(before.index), "its old address");
+        assert_eq!(f.create_req(&id).env["DATABASE_URL"], url, "the same password");
+    }
+    // From now on it is looked after as before.
+    h.fake.lock().unwrap().vms.remove("shop-postgres");
+    let (_, r) = h.post("/admin/reconcile", json!({})).await;
+    assert_eq!(r["repaired"], json!(["shop-postgres"]), "{r}");
+}
+
+#[tokio::test]
+async fn the_storage_vm_stays_stopped_until_a_project_with_a_bucket_is_deployed() {
+    let Some((h, garage)) = harness_storage().await else { return };
+    for p in ["shop", "blog"] {
+        h.create(p, "hello-python").await;
+        let (s, v) = h.call(reqwest::Method::PUT, &format!("/projects/{p}/storage"), Some(json!({}))).await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+    }
+    let has_vm = || h.fake.lock().unwrap().vms.contains_key("ca-storage");
+    h.post("/admin/stop-all", json!({})).await;
+    h.post("/admin/reconcile", json!({})).await;
+    assert!(!has_vm());
+    let (_, v) = h.get("/projects/shop/storage").await;
+    assert_eq!((&v["state"], &v["ready"]), (&json!("stopped"), &json!(false)), "{v}");
+
+    // Deleting one project's files needs the VM for a moment; then it is off again.
+    let (s, e) = h.delete("/projects/blog?delete_data=true").await;
+    assert_eq!(s, StatusCode::NO_CONTENT, "{e}");
+    assert_eq!(garage.lock().unwrap().buckets.len(), 1);
+    h.post("/admin/reconcile", json!({})).await;
+    assert!(!has_vm(), "shop is not deployed");
+
+    let id = h.deploy("shop").await;
+    assert_eq!(h.wait_settled("shop", &id).await["status"], "running");
+    assert!(has_vm());
+    assert_eq!(h.get("/projects/shop/storage").await.1["ready"], true);
+}
+
+#[tokio::test]
+async fn an_app_that_is_booted_again_after_a_reboot_is_not_lost() {
+    let Some(h) = harness(1).await else { return };
+    h.create_hello("web").await;
+    let id = h.deploy("web").await;
+    assert_eq!(h.wait_settled("web", &id).await["status"], "running");
+    h.fake.lock().unwrap().vms.get_mut(&id).unwrap().state = "restarting".into();
+    let (_, r) = h.post("/admin/reconcile", json!({})).await;
+    assert_eq!((&r["lost"], &r["removed"]), (&json!([]), &json!([])), "{r}");
+
+    // The host agent gave up on it.
+    h.fake.lock().unwrap().vms.get_mut(&id).unwrap().state = "exited".into();
+    let (_, r) = h.post("/admin/reconcile", json!({})).await;
+    assert_eq!(r["lost"], json!([id]), "{r}");
 }

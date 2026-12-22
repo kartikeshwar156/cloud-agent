@@ -21,6 +21,8 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 # AES-256-GCM for the secrets store (already in the tree through rustls).
 ring = "0.17"
+# pidfd, setsid and poll for VMs that outlive the host agent.
+libc = "0.2"
 
 # internal crates
 proto = { path = "crates/proto" }

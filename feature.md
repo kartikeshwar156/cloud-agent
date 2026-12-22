@@ -5,7 +5,7 @@ Updated after every phase. Each section lists what that phase added; together th
 what cloud-agent can do today. Full plan: Notes/Phase_Based_Plan.md. Manual checks for each
 phase: phase_Tests/.
 
-Last updated: Phase 2, round 3 (branch phase-2-round-3; manual checks still to be run)
+Last updated: Phase 2, round 4 (branch phase-2-round-4; manual checks still to be run)
 
 
 ## In the code today (summary)
@@ -70,15 +70,21 @@ Infrastructure
 - Firecracker microVMs, one per deployment.
 - One network per VM, NAT to the internet, VMs isolated from each other.
 - Host agent (root, :7070): VMs, builds, health probes, volumes, backups.
-- Durable VMs (databases): spec saved, booted again after a crash (with backoff) and when the
-  host agent starts, stopped cleanly on Ctrl-C.
+- VMs run independently of the host agent and the control plane: closing, crashing or updating
+  either stops no VM. The next host agent takes the running VMs over.
+- After a reboot or power cut, databases and apps start again by themselves, databases first.
+- Durable VMs (databases) are also booted again whenever they crash (with backoff).
+- Kill switch: `ca stop-all --confirm` stops every VM and keeps all data; a project starts again only
+  with its next deploy.
+- systemd services for the host agent and the control plane (scripts/install-services.sh), or two
+  terminals for development.
 - Control plane (ca-api, :8080): state in Postgres, deploy job queue, crash recovery,
   reconcile every 30 s.
 - Guest agent inside each VM: /health, /ready.
 
 Interfaces
 - CLI `ca`: analyze, create, deploy, deployments, status, logs, stop, services, volume,
-  storage, backups, delete, projects.
+  storage, backups, delete, projects, vms, stop-all.
 - MCP server (stdio), 18 tools, so Claude Code can deploy and manage databases, storage and backups.
 - Optional shared API token.
 
@@ -104,6 +110,12 @@ Virtualization
 - Volumes: a sparse ext4 file per database (space is used only when written), attached to the
   VM as a second Firecracker drive and mounted by filesystem UUID; the app waits for it
   (systemd RequiresMountsFor).
+- Re-adopting processes: a VM's process id and start time are saved. A new host agent opens a pidfd
+  (a handle that always means this one process) and watches and stops the VM with it, although it is not
+  its parent. The start time shows whether the id was given to another program meanwhile.
+- Desired state and marks: what is stopped on purpose is written down before it is stopped, so the
+  parts that repair things (reconcile, the host agent's start) leave it alone.
+- systemd services: KillMode=process lets the VMs live on when the host agent's service restarts.
 - Durable VMs and a supervisor: the host agent saves the VM's request to disk, checks every
   2 s, and boots an exited VM again with exponential backoff (2 s doubling to 2 min).
 - Graceful shutdown: Ctrl-Alt-Del through the Firecracker API lets the guest's systemd stop
@@ -112,8 +124,8 @@ Virtualization
   until the new version is healthy, so it can be started again as it was.
 - Pausing a VM (Firecracker API): its CPUs stop for some milliseconds while its volume is copied,
   so the copy shows one single moment.
-- Process groups and signals: each Firecracker runs in its own process group, so a terminal's
-  Ctrl-C reaches only the host agent, which then stops every VM in order.
+- Sessions and signals: each Firecracker runs in its own session (setsid), so neither Ctrl-C nor
+  closing the terminal reaches it.
 
 Networking
 - TAP devices: a virtual network cable per VM (fc-tapN), one end in the VM, one on the host.
@@ -469,7 +481,7 @@ Changes to earlier behaviour
 
 
 ------------------------------------------------------------------
-Phase 2, round 3: blob storage (built 2026-12-20, manual checks to be run)
+Phase 2, round 3: blob storage (2026-12-20)
 ------------------------------------------------------------------
 
 The storage VM
@@ -519,8 +531,46 @@ Limits
 - `ca backups` does not include the files in buckets.
 - While the storage VM is down, no project on the host can reach its files.
 
-- 88 automated tests (31 control-plane). They use a fake Garage; the first run with a real one is in
-  phase_Tests/Phase_2_Round_3.md.
+- 88 automated tests (31 control-plane). They use a fake Garage; the real one was checked by hand
+  (phase_Tests/Phase_2_Round_3.md, which also says what we learned from the bugs found).
+
+
+------------------------------------------------------------------
+Phase 2, round 4: VMs that survive restarts (built 2026-12-20, manual checks to be run)
+------------------------------------------------------------------
+
+VMs live on their own
+- Ctrl-C, a crash, a closed terminal or an update of the host agent stops no VM and cuts no connection,
+  also not between an app and its database.
+- Every VM is saved (/var/lib/cloud-agent/specs, readable by root only): its request, index, process id
+  and start time. On start the host agent takes over those that run and boots the others again.
+- The firewall links are compared with the saved VMs on start; only differences are changed.
+- A pause for a backup that was cut off is ended by the next host agent.
+- VMs that are running but not saved (a build, or a VM that was being removed) are stopped.
+
+After a reboot or power cut
+- Databases boot first; an app waits until its databases answer (at most 90 s). Same IPs, same data;
+  an app keeps the disk it had.
+- An app that can't be booted 5 times in a row is given up, and its deployment becomes `failed`.
+- When the machine goes down, the host agent shuts databases and apps with a volume down cleanly.
+
+Kill switch
+- `ca stop-all --confirm`, POST /admin/stop-all. Stops all apps, workers, databases, the storage VM and
+  builds, and cancels deploys in the queue or in progress.
+- Databases and the storage VM are marked `stopped` first, so reconcile does not start them again; nor
+  does a restart of the host agent or the machine (migration 0007).
+- Data, passwords and IPs are kept. A database starts with the next deploy of its project, the storage
+  VM with the next deploy of a project that has a bucket. New deploys are not blocked.
+
+System services
+- scripts/install-services.sh installs, updates and (--uninstall) removes cloud-agent-hostagent and
+  cloud-agent-api. Units in deploy/, settings in /etc/cloud-agent. Updating interrupts no VM.
+
+Changes to earlier behaviour
+- Ctrl-C in terminal 1 no longer stops the VMs; use `ca stop-all --confirm` or `ca stop NAME`.
+- The host agent waits at most 20 s for open requests when it ends; a running build is ended.
+
+- 97 automated tests (34 control-plane).
 
 
 ------------------------------------------------------------------
@@ -528,8 +578,6 @@ Not built yet (next phases)
 ------------------------------------------------------------------
 
 - Backups of the files in buckets, one project at a time.
-- Phase 2, round 4: VMs keep running when the host agent stops, and apps start again after a reboot
-  (today: stopping the host agent stops every VM, and only databases come back).
 - Phase 2, round 5: several apps per project that call each other over a fixed internal name; clear
   errors for undeclared connections; project names unique per customer; AGENTS.md with the rules for
   customers' agents.
@@ -540,4 +588,4 @@ Not built yet (next phases)
 - Phase 4: OpenAPI, remote MCP, A2A.   Phase 5: jailer, vsock, exec.
 - Phase 6: accounts, OAuth, roles, invitations, sharing one project, history, cron jobs, more
   languages, recipes.
-- Phase 7: sleep, multiple hosts, regions, CDN.   Phase 8: billing, plans, abuse controls.
+- Phase 7: production and scale (promote, several copies per app, spreading traffic, rolling deploys, autoscaling, sleep, multiple hosts, regions, CDN).   Phase 8: billing, plans, abuse controls.

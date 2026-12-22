@@ -20,8 +20,12 @@ async fn main() -> Result<()> {
     tracing::info!("control plane listening on http://{listen}");
     axum::serve(listener, api::routes::router(running.state.clone()))
         .with_graceful_shutdown(async {
-            let _ = tokio::signal::ctrl_c().await;
-            tracing::info!("shutting down");
+            let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).expect("SIGTERM handler");
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {}
+                _ = term.recv() => {}
+            }
+            tracing::info!("shutting down; the VMs keep running");
         })
         .await?;
     Ok(())

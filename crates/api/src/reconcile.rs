@@ -10,7 +10,9 @@
 //! - A VM we know nothing about (e.g. one made by hand with `curl .../vms`) is only reported.
 //! - A project's database VM is never removed here and never marked failed. If its host agent
 //!   no longer has it at all, it is created again, on its volume and its old IP. (One that is
-//!   merely down is booted again by the host agent itself.)
+//!   merely down is booted again by the host agent itself.) Not if the kill switch stopped it.
+//! - VMs keep running without their host agent, and after a reboot the host agent boots them
+//!   again (`restarting`). Neither marks a deployment failed.
 //! - A `running` deployment whose app ran out of memory (and was restarted in its VM) gets a
 //!   warning, shown by `ca status`.
 //! - The scheduler's VM count per host is reset to what the host reports.
@@ -48,6 +50,7 @@ impl Report {
 }
 
 pub async fn run_once(st: &AppState) -> Result<Report> {
+    let _lock = st.reconcile_lock.lock().await; // not while the kill switch works
     let mut report = Report::default();
     let hosts = st.scheduler.lock().await.hosts().to_vec();
     let running = db::deployments_in_status(&st.db, &[S::Running]).await?;

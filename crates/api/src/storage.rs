@@ -217,18 +217,19 @@ async fn ensure_node(st: &AppState, host: &Host, _lock: &MutexGuard<'_, ()>) -> 
     Ok(vm)
 }
 
-/// Reconcile: a storage VM the host agent no longer has is created again; one that no project
-/// uses any more (a removal was cut off) is removed. Returns whether it created one.
+/// Reconcile: a storage VM the host agent no longer has is created again, unless the kill switch
+/// stopped it; one that no project uses any more (a removal was cut off) is removed. Returns
+/// whether it created one.
 pub async fn repair(st: &AppState, host: &Host) -> Result<bool> {
     let lock = st.storage_lock.lock().await;
-    if db::get_storage_node(&st.db, &host.name).await?.is_none() {
+    let Some(node) = db::get_storage_node(&st.db, &host.name).await? else {
         return Ok(false); // removed since the caller looked
-    }
+    };
     if db::bucket_count(&st.db, &host.name).await? == 0 {
         retire_if_unused(st, host, &lock).await?;
         return Ok(false);
     }
-    if hostagent::get_vm(&st.http, &host.agent_url, VM_ID).await?.is_some() {
+    if node.stopped || hostagent::get_vm(&st.http, &host.agent_url, VM_ID).await?.is_some() {
         return Ok(false);
     }
     ensure_node(st, host, &lock).await?;
@@ -263,6 +264,32 @@ async fn retire_if_unused(st: &AppState, host: &Host, _lock: &MutexGuard<'_, ()>
     Ok(())
 }
 
+/// The storage VM as the API shows it.
+pub async fn vm_state(st: &AppState, host: Option<&str>) -> String {
+    let agent = deploy::agent_url_for(st, host).await;
+    match hostagent::get_vm(&st.http, &agent, VM_ID).await {
+        Ok(Some(vm)) => vm.state,
+        Ok(None) if stopped(st, host.unwrap_or_default()).await.unwrap_or(false) => "stopped".into(),
+        Ok(None) => "missing".into(),
+        Err(_) => "unknown (host agent unreachable)".into(),
+    }
+}
+
+/// Did the kill switch stop the storage VM of `host`?
+async fn stopped(st: &AppState, host: &str) -> Result<bool> {
+    Ok(db::get_storage_node(&st.db, host).await?.is_some_and(|n| n.stopped))
+}
+
+/// The storage VM was started only to delete files: stops it again if the kill switch had
+/// stopped it and no deployed app needs it. The other projects' files stay on its volume.
+async fn stop_again(st: &AppState, host: &Host, _lock: &MutexGuard<'_, ()>) -> Result<()> {
+    if db::get_storage_node(&st.db, &host.name).await?.is_none() || db::bucket_in_use(&st.db, &host.name).await? {
+        return Ok(());
+    }
+    db::set_storage_stopped(&st.db, &host.name).await?;
+    hostagent::delete_vm(&st.http, &host.agent_url, VM_ID).await
+}
+
 async fn host_named(st: &AppState, name: Option<&str>) -> Result<Host> {
     let scheduler = st.scheduler.lock().await;
     name.and_then(|n| scheduler.get(n)).cloned().with_context(|| format!("host {name:?} of the bucket is not known"))
@@ -273,6 +300,7 @@ async fn host_named(st: &AppState, name: Option<&str>) -> Result<Host> {
 pub async fn remove(st: &AppState, row: &ServiceRow, delete_data: bool) -> Result<()> {
     db::mark_service_removing(&st.db, &row.project, &row.kind).await?;
     let host = host_named(st, row.host.as_deref()).await?;
+    let was_stopped = stopped(st, &host.name).await?;
     let vm = hostagent::get_vm(&st.http, &host.agent_url, VM_ID).await?;
     if delete_data {
         let vm = match vm {
@@ -292,6 +320,9 @@ pub async fn remove(st: &AppState, row: &ServiceRow, delete_data: bool) -> Resul
     if let Err(e) = retire_if_unused(st, &host, &lock).await {
         // The bucket is gone, which is what was asked for; reconcile tries again.
         tracing::warn!(error = %format!("{e:#}"), "could not remove the unused storage VM");
+    }
+    if was_stopped {
+        stop_again(st, &host, &lock).await?;
     }
     Ok(())
 }
@@ -330,9 +361,13 @@ pub async fn delete_kept_data(st: &AppState, project: &str) -> Result<bool> {
         if hostagent::get_volume(&st.http, &host.agent_url, VM_ID).await?.is_none() {
             continue;
         }
+        let was_stopped = stopped(st, &host.name).await?;
         let vm = ensure_node(st, &host, &lock).await?;
         found |= delete_files(st, &open(st, &host, &vm).await?, project).await?;
         retire_if_unused(st, &host, &lock).await?;
+        if was_stopped {
+            stop_again(st, &host, &lock).await?;
+        }
     }
     secrets::delete_scope(&st.db, &scope(project)).await?;
     Ok(found)
@@ -350,15 +385,10 @@ pub async fn info(st: &AppState, row: &ServiceRow) -> Result<StorageInfo> {
             None
         }
     };
-    let agent = deploy::agent_url_for(st, row.host.as_deref()).await;
-    let state = match hostagent::get_vm(&st.http, &agent, VM_ID).await {
-        Ok(Some(vm)) => vm.state,
-        Ok(None) => "missing".into(),
-        Err(_) => "unknown (host agent unreachable)".into(),
-    };
+    let state = vm_state(st, row.host.as_deref()).await;
     Ok(StorageInfo {
         bucket: name,
-        ready: row.status == "ready",
+        ready: row.status == "ready" && state != "stopped",
         detail: row.detail.clone(),
         requested: row.requested,
         endpoint: endpoint(st, &ip),

@@ -4,10 +4,11 @@ use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
 use tokio::net::UnixStream;
-use tokio::process::{Child, Command};
+use tokio::process::Command;
 
 use crate::client::Client;
 use crate::models::*;
+use crate::process::{Adopted, Process};
 
 /// Same boot args as your manual script.
 pub const DEFAULT_BOOT_ARGS: &str = "console=ttyS0 reboot=k panic=1";
@@ -35,11 +36,21 @@ pub struct NetSpec {
     pub guest_mac: String,
 }
 
-/// A booted Firecracker process. Dropping it kills the VM.
+/// A booted Firecracker process. Dropping it kills the VM, until [`RunningVm::keep`].
 pub struct RunningVm {
-    child: Child,
+    process: Process,
     client: Client,
     work_dir: PathBuf,
+    /// It outlives this process: a later host agent takes it over with [`adopt`].
+    kept: bool,
+}
+
+impl Drop for RunningVm {
+    fn drop(&mut self) {
+        if !self.kept {
+            self.process.kill();
+        }
+    }
 }
 
 impl RunningVm {
@@ -48,7 +59,7 @@ impl RunningVm {
     }
 
     pub fn pid(&self) -> Option<u32> {
-        self.child.id()
+        self.process.pid()
     }
 
     /// Serial console output of the guest (kernel + systemd + the app's stdout).
@@ -57,13 +68,13 @@ impl RunningVm {
     }
 
     pub fn has_exited(&mut self) -> bool {
-        matches!(self.child.try_wait(), Ok(Some(_)))
+        self.process.has_exited()
     }
 
     /// Waits for the Firecracker process to exit, which it does when the guest reboots
     /// (`reboot=k` in the boot args). Returns false if it is still running after `timeout`.
     pub async fn wait_exit(&mut self, timeout: Duration) -> bool {
-        tokio::time::timeout(timeout, self.child.wait()).await.is_ok()
+        tokio::time::timeout(timeout, self.process.wait()).await.is_ok()
     }
 
     pub async fn pause(&self) -> Result<()> {
@@ -100,14 +111,28 @@ impl RunningVm {
         Ok((snapshot_path, mem_file_path))
     }
 
+    /// From now on the VM keeps running when this process ends. To be called once everything
+    /// [`adopt`] needs is saved; before that, nobody would find the VM again.
+    pub fn keep(&mut self) {
+        self.kept = true;
+    }
+
+    /// Paused through the API, e.g. for a backup that was cut off.
+    pub async fn is_paused(&self) -> Result<bool> {
+        let info = tokio::time::timeout(Duration::from_secs(5), self.client.get("/"))
+            .await
+            .context("firecracker does not answer")??;
+        Ok(info["state"] == "Paused")
+    }
+
     /// Kills the process without waiting for it.
     pub fn kill(&mut self) {
-        let _ = self.child.start_kill();
+        self.process.kill();
     }
 
     pub async fn shutdown(mut self) -> Result<()> {
-        let _ = self.child.start_kill();
-        let _ = self.child.wait().await;
+        self.process.kill();
+        self.process.wait().await;
         Ok(())
     }
 
@@ -151,26 +176,29 @@ pub async fn spawn_and_boot(spec: &VmSpec) -> Result<RunningVm> {
     let console = std::fs::File::create(spec.work_dir.join("console.log"))?;
     let console_err = console.try_clone()?;
 
-    let child = Command::new(&spec.firecracker_bin)
+    let mut command = Command::new(&spec.firecracker_bin);
+    command
         .arg("--api-sock")
         .arg(&socket)
         .current_dir(&spec.work_dir)
         .stdin(Stdio::null())
         .stdout(Stdio::from(console))
         .stderr(Stdio::from(console_err))
-        // Its own process group: Ctrl-C in the host agent's terminal goes to the whole
-        // foreground group, and must reach only the host agent, which then stops each VM
-        // cleanly (databases get time to flush). Orphans are handled by `find_orphans`.
-        .process_group(0)
-        .kill_on_drop(true)
-        .spawn()
-        .with_context(|| format!("starting {}", spec.firecracker_bin.display()))?;
+        .kill_on_drop(false);
+    // Its own session: neither Ctrl-C in the host agent's terminal nor closing that terminal
+    // reaches the VM, which lives on without the host agent.
+    // SAFETY: setsid is async-signal-safe, and the closure touches no memory of the parent.
+    unsafe {
+        command.pre_exec(|| if libc::setsid() < 0 { Err(std::io::Error::last_os_error()) } else { Ok(()) });
+    }
+    let child = command.spawn().with_context(|| format!("starting {}", spec.firecracker_bin.display()))?;
 
     // From here on, an early return drops `vm`, which kills the Firecracker process.
     let vm = RunningVm {
-        child,
+        process: Process::Child(child),
         client: Client::new(&socket),
         work_dir: spec.work_dir.clone(),
+        kept: false,
     };
 
     wait_for_socket(&socket, Duration::from_secs(3)).await?;
@@ -264,8 +292,24 @@ fn path_str(p: &Path) -> String {
     p.to_string_lossy().into_owned()
 }
 
+/// Takes over a VM that an earlier host agent started and left running: its process id and
+/// start time ([`crate::start_time`]) as saved then. Err: that process is gone, or is not this VM.
+pub fn adopt(work_dir: &Path, pid: u32, started: u64) -> Result<RunningVm> {
+    let process = Adopted::open(pid, started)?;
+    let socket = work_dir.join("firecracker.sock");
+    if api_socket_of(pid).as_deref() != Some(socket.as_path()) {
+        bail!("process {pid} is not the VM in {}", work_dir.display());
+    }
+    Ok(RunningVm {
+        process: Process::Adopted(process),
+        client: Client::new(socket),
+        work_dir: work_dir.to_path_buf(),
+        kept: true,
+    })
+}
+
 /// Firecracker processes whose API socket is under `root`, left running by an earlier host
-/// agent that ended without stopping them (killed, or crashed): (pid, socket).
+/// agent: (pid, socket). Those that are saved are taken over with [`adopt`], not stopped.
 pub fn find_orphans(root: &Path) -> Vec<(u32, PathBuf)> {
     let Ok(entries) = std::fs::read_dir("/proc") else { return Vec::new() };
     let me = std::process::id();

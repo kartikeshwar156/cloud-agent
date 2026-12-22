@@ -4,7 +4,7 @@ use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use proto::{
     BackupInfo, BuildRequest, BuildResult, CreateBackupRequest, CreateVmRequest, LogsResponse, ReadyResponse,
-    ResizeVolumeRequest, RestoreResult, SnapshotInfo, VmInfo, VolumeInfo, VolumeRequest, WorkloadKind,
+    ResizeVolumeRequest, RestoreResult, SnapshotInfo, StopAllResult, VmInfo, VolumeInfo, VolumeRequest, WorkloadKind,
     SERVICE_READY_FILE,
 };
 use serde_json::{json, Value};
@@ -29,6 +29,7 @@ pub fn router(state: AppState) -> Router {
         .route("/volumes", get(list_volumes).post(create_volume))
         .route("/volumes/{id}", get(get_volume).delete(delete_volume))
         .route("/volumes/{id}/resize", post(resize_volume))
+        .route("/admin/stop-all", post(stop_all))
         .route("/backups", get(list_backups).post(create_backup))
         .route("/backups/{id}", delete(delete_backup))
         .route("/backups/{id}/restore", post(restore_backup))
@@ -43,7 +44,7 @@ async fn health(State(st): State<AppState>) -> Json<Value> {
     Json(json!({ "ok": true, "vms": vms, "restarting": down, "images": st.images() }))
 }
 
-/// Running VMs, and durable VMs that are down (`state: restarting`).
+/// Running VMs, and VMs that are down and will be booted again (`state: restarting`).
 async fn list_vms(State(st): State<AppState>) -> Json<Vec<VmInfo>> {
     let mut inner = st.inner.lock().await;
     let mut out: Vec<VmInfo> = inner
@@ -146,12 +147,11 @@ async fn create_vm(
     // slot is released or handed to the VM, never leaked.
     let task = tokio::spawn(async move {
         match st.boot(&req, index).await {
-            Ok(entry) => {
+            Ok(mut entry) => {
+                // Saved before it can be deleted, so a deleted VM never stays saved.
+                st.save_running(&mut entry).await;
                 let info = entry.info.clone();
                 st.release(&req.id, index, Some(entry)).await;
-                if req.durable {
-                    st.save_spec(&info, &req).await?;
-                }
                 Ok(info)
             }
             Err(e) => {
@@ -233,11 +233,13 @@ async fn vm_ready(State(st): State<AppState>, Path(id): Path<String>) -> ApiResu
     let (info, exited, console) = {
         let mut inner = st.inner.lock().await;
         if let Some(d) = inner.down.get(&id) {
+            let exited = d.info.state == "exited";
             let detail = match &d.last_error {
+                Some(e) if exited => format!("the VM could not be booted again ({e})"),
                 Some(e) => format!("the VM is down and will be booted again ({e})"),
                 None => "the VM is being booted again".into(),
             };
-            return Ok(Json(ReadyResponse { id, ready: false, exited: false, app_restarts: None, out_of_memory: false, detail }));
+            return Ok(Json(ReadyResponse { id, ready: false, exited, app_restarts: None, out_of_memory: false, detail }));
         }
         if inner.parked.contains_key(&id) {
             let detail = "the VM is stopped".into();
@@ -347,7 +349,15 @@ async fn delete_vm(State(st): State<AppState>, Path(id): Path<String>) -> ApiRes
     }
 }
 
-/// The console of a running VM, or of a durable VM's last boot while it is down.
+/// The kill switch. The control plane marks the databases as stopped first; called directly,
+/// its reconcile would create them again.
+async fn stop_all(State(st): State<AppState>) -> ApiResult<Json<StopAllResult>> {
+    // In its own task: it goes on if the caller disconnects.
+    let task = tokio::spawn(async move { st.stop_all().await });
+    Ok(Json(task.await.map_err(|e| anyhow::anyhow!("stopping all VMs failed: {e}"))?))
+}
+
+/// The console of a running VM, or of a VM's last boot while it is down.
 async fn vm_logs(State(st): State<AppState>, Path(id): Path<String>) -> ApiResult<Json<LogsResponse>> {
     let path = {
         let inner = st.inner.lock().await;
@@ -396,6 +406,7 @@ async fn pause_vm(State(st): State<AppState>, Path(id): Path<String>) -> ApiResu
     let entry = inner.vms.get_mut(&id).ok_or_else(|| not_found(&id))?;
     entry.vm.pause().await?;
     entry.info.state = "paused".into();
+    st.save(&entry.info, &entry.req).await;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -404,6 +415,7 @@ async fn resume_vm(State(st): State<AppState>, Path(id): Path<String>) -> ApiRes
     let entry = inner.vms.get_mut(&id).ok_or_else(|| not_found(&id))?;
     entry.vm.resume().await?;
     entry.info.state = "running".into();
+    st.save(&entry.info, &entry.req).await;
     Ok(StatusCode::NO_CONTENT)
 }
 

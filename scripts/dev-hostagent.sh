@@ -10,7 +10,9 @@
 #   sudo images/build-runtime.sh postgres18 && sudo images/build-runtime.sh valkey9   (databases)
 #   sudo images/build-runtime.sh mysql84 && sudo images/build-runtime.sh ferretdb2    (databases)
 # Database VMs keep their data on volumes in /var/lib/cloud-agent/volumes (CA_VOLUMES_DIR) and
-# are booted again when the host agent starts (saved specs in /var/lib/cloud-agent/specs).
+# are booted again when they stop. Every VM is saved in /var/lib/cloud-agent/specs.
+# Ctrl-C ends only the host agent: the VMs keep running and the next one takes them over.
+# `ca stop-all --confirm` stops them. Without terminals: scripts/install-services.sh.
 # Backups of the volumes go to /var/lib/cloud-agent/backups (CA_BACKUP_DIR).
 set -euo pipefail
 

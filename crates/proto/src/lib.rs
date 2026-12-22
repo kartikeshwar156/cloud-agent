@@ -267,8 +267,8 @@ pub struct VmInfo {
     pub guest_mac: String,
     pub port: Option<u16>,
     pub pid: Option<u32>,
-    /// `running`, `exited`, `paused`, `restarting` (a durable VM that is down and will be
-    /// booted again), or `stopped` (by `POST /vms/{id}/stop`; it keeps its disk and IP).
+    /// `running`, `exited`, `paused`, `restarting` (it is down and will be booted again: a
+    /// database that stopped, or any VM after a reboot), or `stopped` (by `POST /vms/{id}/stop`; it keeps its disk and IP).
     pub state: String,
     pub work_dir: String,
     #[serde(default)]
@@ -276,9 +276,20 @@ pub struct VmInfo {
     /// Attached volume ids.
     #[serde(default)]
     pub volumes: Vec<String>,
-    /// How often the host agent booted this durable VM again after it stopped.
+    /// How often the host agent booted this VM again after it stopped.
     #[serde(default)]
     pub restarts: u32,
+}
+
+/// What the kill switch did.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StopAllResult {
+    /// VM ids. Their volumes are kept.
+    pub stopped: Vec<String>,
+    /// VMs that could not be stopped in time (they kept booting).
+    pub failed: Vec<String>,
+    /// Builds that were ended.
+    pub builds: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -1,0 +1,18 @@
+# Installed by scripts/install-services.sh. Settings: /etc/cloud-agent/api.env
+[Unit]
+Description=cloud-agent control plane
+# It runs without the host agent too, and retries every 30 s.
+After=network-online.target postgresql.service cloud-agent-hostagent.service
+Wants=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+# Not root: it only reads the project directories and its secret key.
+User=@USER@
+EnvironmentFile=/etc/cloud-agent/api.env
+ExecStart=/usr/local/lib/cloud-agent/ca-api
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

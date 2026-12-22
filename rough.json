@@ -1,1 +1,14 @@
-{"upload":"http://172.16.2.2:3900/app-photos-files/files/kei%20sha.jpeg?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=GK05f2ff0ee86ba321f76bbdfd%2F20261220%2Fus-east-1%2Fs3%2Faws4_request&X-Amz-Date=20261220T115303Z&X-Amz-Expires=600&X-Amz-SignedHeaders=host&X-Amz-Signature=11866c1325d1e40bc1ddf8a415f94123082ebbabc9e6b0e5b7ec8c5617eb57e5","download":"http://172.16.2.2:3900/app-photos-files/files/kei%20sha.jpeg?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=GK05f2ff0ee86ba321f76bbdfd%2F20261220%2Fus-east-1%2Fs3%2Faws4_request&X-Amz-Date=20261220T115303Z&X-Amz-Expires=600&X-Amz-SignedHeaders=host&X-Amz-Signature=155fad7aa3a98f382439c214e4cd8a496740cb187162dcc542881c32b1abf37c"}
+karkus@karkus-LOQ-15ARP9:~/Desktop/cloud-agent$ vmlist
+shop-mysql               running     172.16.1.2    pid 2571888  restarts 0
+shop-1797953320797       running     172.16.2.2    pid 2572674  restarts 0
+photos-postgres          running     172.16.4.2    pid 2574392  restarts 0
+ca-storage               running     172.16.5.2    pid 2574445  restarts 0
+photos-1797953887061     running     172.16.6.2    pid 2580287  restarts 0
+
+
+karkus@karkus-LOQ-15ARP9:~/Desktop/cloud-agent$ sleep 40; vmlist
+shop-mysql               running     172.16.1.2    pid 4209     restarts 1
+shop-1797953320797       running     172.16.2.2    pid 4278     restarts 1
+photos-postgres          running     172.16.4.2    pid 4203     restarts 1
+ca-storage               running     172.16.5.2    pid 4188     restarts 1
+photos-1797953887061     running     172.16.6.2    pid 4292     restarts 1

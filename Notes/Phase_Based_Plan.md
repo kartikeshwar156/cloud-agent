@@ -1,9 +1,13 @@
 # cloud-agent: phase-based plan
 
-*Updated 2026-12-20: Phase 2, round 3 (blob storage) is built; its manual checks are still to be
-run. Rounds 4 (VMs that survive restarts) and 5 (apps that call each other) are planned. The plan covers
+*Updated 2026-12-20: Phase 2, round 3 (blob storage) is done. Round 4 (VMs that survive restarts) is
+built; its manual checks are still to be run. Round 5 (apps that call each other) is planned. The plan covers
 every feature on ample.computer's comparison page and its
 `AGENTS.md`, mapped onto the current code.*
+
+*Updated 2026-12-22: production deployment (several copies per app, spreading traffic, rolling deploys,
+autoscaling, several servers) is built in this repository, as Phase 7 "Production and scale". Phase 3
+gets two items it needs first.*
 
 ## Decisions
 
@@ -21,6 +25,11 @@ every feature on ample.computer's comparison page and its
    - `graphify update .`;
    - a `phase_Tests/<Phase>.md` with manual checks and a pass/fail table;
    - a check-in before the next phase.
+5. **Production in this repository** (decided 2026-12-22): a prototype side, called `dev` (`crates/api`, phases
+   1–6) and a production side, called `prod` (`crates/prod`, Phase 7). Both use the same host agent, `firecracker`,
+   `network`, `builder`, `services` and `edge`, so one `cargo test` checks both. Each side manages
+   only the VMs it created. Production starts its own VMs from a release; it never takes over a
+   running prototype VM.
 
 ## What each feature needs
 
@@ -62,12 +71,13 @@ every feature on ample.computer's comparison page and its
 | Agent signup without a person; claim by email within 48 h | 6 | 🟢 (🟠 real email from Phase 8) |
 | Scheduled jobs: cron or interval, time zone, command or HTTP request, retries, history | 6 | 🟢 HTTP / 🔵 command |
 | Raw machines: `server create --template`, `server exec`, `service start` | 6 | 🔵 |
-| S3-compatible storage buckets + upload URLs | 2, round 3 (built) | 🔵 (Garage, self-hosted); public links need Phase 3 |
+| S3-compatible storage buckets + upload URLs | 2, round 3 ✅ | 🔵 (Garage, self-hosted); public links need Phase 3 |
 | Languages: Go, Ruby, PHP, Java, .NET, Elixir, Rust (besides Node, Python, static) | 6 | 🔵 |
 | Catalogue of verified framework recipes (Ample has 2,144) | 6 | 🟣 mechanism + ~20 recipes |
-| Idle sleep, wake on request, `awake` wrapper | 7 | 🔵 |
-| Regions (USA / Europe), placed automatically; multiple hosts | 7 | 🟠 servers in two regions |
-| CDN for static files and buckets | 7 | 🟠 Cloudflare/Bunny, or our caching proxy |
+| Idle sleep, wake on request, `awake` wrapper | 7 (round 5) | 🔵 |
+| Regions (USA / Europe), placed automatically; multiple hosts | 7 (round 6) | 🟠 servers in two regions |
+| CDN for static files and buckets | 7 (round 7) | 🟠 Cloudflare/Bunny, or our caching proxy |
+| Production: several copies per app, traffic spread across them, rolling deploys, autoscaling *(ours)* | 7 (rounds 1–5) | 🔵 |
 | Transactional email: verified sender, MJML/HTML templates | 8 | 🟠 SES/Postmark/Resend + DNS |
 | Plans (free 2 apps / Pro 10 / Scale 50), usage metering, spending cap on by default | 8 | 🟢 logic / 🟠 Stripe for payments |
 | Abuse controls (spam, mining, phishing) | 8 | 🟣 |
@@ -216,8 +226,9 @@ Checks with tick boxes are in `phase_Tests/Phase_2_Databases.md` (to be run by t
 Firecracker). **Round 2 built** on branch `phase-2-round-2` (2026-12-19): 2A+, 2E, 2F, 2G
 and resizing. Added on the user's request: memory and CPUs per app, out-of-memory messages, and
 automatic backups off by default. Checks: `phase_Tests/Phase_2_Round_2.md`. **Round 3 built** on
-branch `phase-2-round-3` (2026-12-20): blob storage (2H, see "Round 3" below). Checks, to be run by
-the user: `phase_Tests/Phase_2_Round_3.md`. Round 2's differences from the plan below:
+branch `phase-2-round-3` (2026-12-20): blob storage (2H, see "Round 3" below). Checks:
+`phase_Tests/Phase_2_Round_3.md`. **Round 4 built** on branch `phase-2-round-4` (2026-12-20): see
+"Round 4" below. Checks, to be run by the user: `phase_Tests/Phase_2_Round_4.md`. Round 2's differences from the plan below:
 
 - 2G copies the whole volume while the VM is paused, instead of nightly dumps: one method for every
   engine and for app volumes, no dump tools or `/exec` needed. Backups are on the same host; sending
@@ -280,10 +291,11 @@ Round 1's differences from the plan below:
   - pgvector works;
   - backup and restore work.
 
-### Round 3 (built, checks to be run): blob storage
+### Round 3 ✅: blob storage
 
-Built on 2026-12-20 and tested against a fake Garage. **A real Garage has not run yet:** that is the
-first thing the manual checks do. Different from the table below, or decided while building:
+Built and checked by hand with a real Garage on 2026-12-20. Two bugs with deleting VMs were found and
+fixed; what we learned is in `phase_Tests/Phase_2_Round_3.md`. Different from the table below, or decided
+while building:
 
 - **Garage 2.6.0,** the official binary, unmodified. The image is called `garage2`, like the others.
 - The storage VM and its volume are both called `ca-storage`: 512 MB, 1 CPU, a 20 GB sparse volume
@@ -343,7 +355,24 @@ by GB (Phase 8). If that one VM is down, no project on the host can reach its fi
 **Licence:** Garage is AGPL. That allows offering it as a service; changes to Garage itself would
 have to be published, so we run it unmodified.
 
-### Round 4 (planned, not built): VMs that survive restarts
+### Round 4 (built, checks to be run): VMs that survive restarts
+
+Built on 2026-12-20 and tried on real Firecracker VMs in a separate test network. The systemd services
+and a real reboot are first run by the manual checks. Different from the table below, or decided while
+building:
+
+- **Links are not saved,** because they follow from the saved requests: a VM has a link to each database
+  it asked for that still exists.
+- **A VM's saved details are deleted first** when it is removed. If the host agent dies half-way, the
+  next one stops that VM instead of taking it over.
+- **An app waits up to 90 s** for its databases to answer before it is booted again. After 5 failed boots
+  it is given up and its deployment becomes `failed`; databases are always tried again.
+- **When the machine goes down,** the host agent notices (`systemctl is-system-running`) and shuts the VMs
+  down cleanly. On a plain restart of the service it leaves them alone.
+- **The kill switch** is `ca stop-all --confirm` (`POST /admin/stop-all`). It also cancels deploys that are
+  queued or running. It is not offered to agents over MCP. Migration 0007.
+- An app VM that crashes while the host agent is there still makes its deployment `failed`, as before.
+- The host agent takes its port before anything else, so starting a second one touches no VM.
 
 Decided on 2026-12-20: a VM's life must not depend on the control plane or the host agent process.
 Closing the control plane already stops no VM. Closing the host agent stops all of them; databases
@@ -414,6 +443,9 @@ resizer ──► http://subtitles.internal:9000 ──► fixed virtual IP ─�
 
 The virtual IPs and links must survive a host agent restart, like everything in round 4.
 
+`<app>.internal` is built so that it can point at **several** VMs later (production copies, Phase 7,
+round 3); in this round it points at exactly one.
+
 Callers need a timeout and a retry: a call that is open while the old VM is stopped is cut off
 (graceful shutdown comes after all phases, see "Later"). The commands' names are not decided yet.
 
@@ -429,8 +461,11 @@ Callers need a timeout and a retry: a call that is open while the old VM is stop
 | 4 | **Zero-downtime:** boot the new VM, health-check it, switch the proxy, then stop the old one. If the new one fails, the old one keeps serving | 🔵 | the order is done since 1.5 (`deploy.rs`); left: the proxy switch (item 7) |
 | 5 | **Rollback:** `POST /projects/{n}/rollback [--to id]` redeploys a previous healthy artifact (no rebuild; data is not rolled back) | 🟢 / 🔵 | keep the last 5 artifacts per project |
 | 6 | **Env vars:** `GET/PUT/DELETE /projects/{n}/env`, `--env KEY=VAL`, `--env-file`; encrypted (D4); merged with the service URLs | 🟢 | `secrets.rs` |
-| 7 | **Edge proxy:** register `name.<CA_APPS_DOMAIN>` → `guest_ip:port` with Caddy's admin API on a healthy deploy, remove it on stop. WebSockets, streaming and 15-minute timeouts | 🟢 (Caddy on localhost) | `api/src/edge.rs`; `deploy/Caddyfile` |
-| 8 | **Custom domains:** `ca domain add <app> www.example.com` prints the DNS target, checks the DNS record, then TLS through Caddy on-demand (the `ask` endpoint `/internal/domains/check` already sketched in `deploy/Caddyfile.example`) | 🟠 public IP + domain | table `domains`; route `/internal/domains/check` |
+| 7 | **Edge proxy:** register `name.<CA_APPS_DOMAIN>` → `guest_ip:port` with Caddy's admin API on a healthy deploy, remove it on stop. WebSockets, streaming and 15-minute timeouts. Built as its own crate, so the production side (Phase 7) uses the same code; here one VM per domain, from Phase 7 round 2 several | 🟢 (Caddy on localhost) | `crates/edge`; `deploy/Caddyfile` |
+| 8 | **Custom domains:** `ca domain add <app> www.example.com` prints the DNS target, checks the DNS record, for dev apps and prod apps alike (decided 2026-12-22); a domain points at one app of one side at a time. Then TLS through Caddy on-demand (the `ask` endpoint `/internal/domains/check` already sketched in `deploy/Caddyfile.example`) | 🟠 public IP + domain | table `domains`; route `/internal/domains/check` |
+
+| 9 | **VM owner:** every VM records which side created it: `dev` or `prod` (Phase 7). Each side's reconcile, delete and kill switch touch only its own VMs. The kill switch is split per side (decided 2026-12-22): `ca stop-app dev` stops all dev VMs, `ca stop-app prod` all prod VMs; it replaces today's `ca stop-all --confirm` and still asks for `--confirm`, and each side has its own token for the host agent. The host agent alone still hands out network slots and IPs. Saved VMs from round 4 without an owner count as `dev` | 🔵 | `proto`; `hostagent/state.rs`, `specs.rs`, `routes.rs`; `api/src/reconcile.rs` |
+| 10 | **Release + `ca promote <app>`:** a release is a fixed, versioned description of a healthy artifact: image, start command, port, databases and bucket, env var names (secrets only as references, never as values). Until Phase 7 a promote only stores and shows the release | 🟢 | `proto::Release`; `api/src/release.rs`; `cli`, `mcp` |
 
 **Tests:**
 - Packer exclusions (fixtures with `.env` and `.pem`).
@@ -438,6 +473,8 @@ Callers need a timeout and a retry: a call that is open while the old VM is stop
 - `up` ordering (fake host agent).
 - Rollback picks the right artifact.
 - Edge registration against a real local Caddy.
+- A side's reconcile and delete leave the other side's VMs alone; a saved VM without an owner is read as `dev`; `ca stop-app dev` leaves prod VMs running and the other way round.
+- A release is written and read back unchanged and holds no secret values.
 
 ---
 
@@ -498,16 +535,53 @@ access ends at once after removal; the history has an entry for every change.
 
 ---
 
-## Phase 7: Scale
+## Phase 7: Production and scale
 
-| # | Item | Mark | Code |
+Decided on 2026-12-22: running apps for real traffic is built here, as a production side
+(`crates/prod`) next to the prototype side (`crates/api`).
+
+```
+ prototype side (crates/api)                  production side (crates/prod)
+ analyze → build → deploy → test   ──────►    release → N copies → edge spreads the traffic
+                 ca promote <app>             rolling deploys, autoscaling, several servers
+
+        both use: host agent, firecracker, network, builder, services, edge
+```
+
+**Rules:**
+- Each side manages only the VMs it created (VM owner, Phase 3, item 9).
+- Only the host agent hands out network slots and IPs.
+- Production starts its own VMs from a release (Phase 3, item 10); it never takes over a running
+  prototype VM.
+
+| Round | Item | Mark | Code |
 |---|---|---|---|
-| 1 | **Idle sleep / wake:** after N minutes without requests, snapshot and stop the app VM; the proxy holds the next request, restores the snapshot (target under 1 s) and forwards it. `ca-awake -- <cmd>` marks background work so the VM isn't put to sleep | 🔵 | snapshot restore in `firecracker`; host agent `sleep/wake`; a small wake proxy in front of Caddy (`crates/edge`) |
-| 2 | **Multiple hosts:** host agents register and heartbeat with free CPU and RAM; the scheduler bin-packs; database VMs stay on their volume's host | 🟢 (two host agents on one machine) / 🟠 real servers | `scheduler`; table `hosts` (exists) |
-| 3 | **Regions:** `region` on hosts and projects, chosen automatically (default `us`) | 🟠 servers in two regions | `scheduler` |
-| 4 | **CDN:** cache headers + a caching proxy for static sites and public buckets; or a provider in front | 🟢 proxy / 🟠 provider | `crates/edge` |
-| 5 | **Private network between hosts:** encrypted (e.g. WireGuard), with a different VM address range per host. Links and `<app>.internal` work across hosts; a project's apps and databases stay in one region | 🟠 several servers | `network`; `hostagent` |
-| 6 | **Several control planes:** jobs get a lease that is renewed (today a starting instance re-queues every running job), the storage lock moves to Postgres, one instance at a time runs reconcile and backups; the same secret key on all, a load balancer in front | 🟢 | `jobs.rs`, `storage.rs`, `reconcile.rs`, `backups.rs` |
+| 1 | **Production apps:** `ca promote <app>` creates a production app from a release, with its own tables, jobs and reconcile. Its databases are separate production databases (decided 2026-12-22): on the first promote, when the app has no production database yet, it gets a new, empty one; later promotes keep using the same one with its data. Data is never copied from dev to prod. So the app must create its own tables at start (its migrations); `AGENTS.md` says so. `ca status` shows both sides, e.g. "promoted, 3 copies running" | 🟢 / 🔵 | `crates/prod` (tables `prod_apps`, `prod_releases`); `cli`, `mcp` |
+| 2 | **Edge proxy with several copies:** a domain points at N VMs and requests are spread across them; health checks take a broken copy out and put it back once it is healthy | 🟢 | `crates/edge` (Caddy upstreams, load balancing, health checks) |
+| 3 | **Replicas and rolling deploys:** the customer picks 1–N copies. A new version starts copy by copy; old copies stop only once new ones are healthy. Graceful shutdown (moved here from "Later"): SIGTERM, up to ~30 s to finish open requests, database links kept until then. Each copy gets its own database link. Workers: a rule so that two copies don't do the same job. `<app>.internal` points at all healthy copies | 🔵 | `crates/prod`; host agent; `network` |
+| 4 | **Production data:** replication and failover, point-in-time restore (WAL-G to S3); moved here from "Later" | 🔵 / 🟠 S3 | `crates/prod`; `services` |
+| 5 | **Autoscaling and sleep:** more copies when traffic rises, fewer when it falls, between a minimum and maximum the customer sets. **Idle sleep / wake** for prototypes: after N minutes without requests, snapshot and stop the app VM; the proxy holds the next request, restores the snapshot (target under 1 s) and forwards it. `ca-awake -- <cmd>` marks background work so the VM isn't put to sleep | 🔵 | `crates/prod`; `crates/edge`; snapshot restore in `firecracker`; host agent `sleep/wake` |
+| 6 | **Multiple hosts, private network, regions:** host agents register and heartbeat with free CPU and RAM; the scheduler bin-packs; database VMs stay on their volume's host. Hosts are joined by an encrypted network (e.g. WireGuard) with a different VM address range per host; links and `<app>.internal` work across hosts. `region` on hosts and projects, chosen automatically (default `us`); a project's apps and databases stay in one region | 🟢 (two host agents on one machine) / 🟠 real servers in two regions | `scheduler`; table `hosts` (exists); `network`; `hostagent` |
+| 7 | **CDN for production:** cache headers + a caching proxy for static sites and public buckets; or a provider in front. Prototypes have no CDN | 🟢 proxy / 🟠 provider | `crates/edge` |
+| 8 | **Several control planes, for both sides:** jobs get a lease that is renewed (today a starting instance re-queues every running job), the storage lock moves to Postgres, one instance at a time runs reconcile and backups; the same secret key on all, a load balancer in front | 🟢 | `jobs.rs`, `storage.rs`, `reconcile.rs`, `backups.rs`, `crates/prod` |
+
+Rounds 1–5 can be checked on one machine; rounds 6–8 need rented servers (round 6 partly). Before real
+customer traffic, also: load tests, failure tests (servers killed on purpose), monitoring and alerts.
+
+**Decided on 2026-12-22:**
+
+| # | Question | Decision | Where |
+|---|---|---|---|
+| 1 | What does the kill switch stop? | One side at a time: `ca stop-app dev` stops all dev VMs, `ca stop-app prod` all prod VMs | Phase 3, item 9 |
+| 2 | Custom domains for prototypes? | Yes, for dev and prod apps | Phase 3, item 8 |
+| 3 | Data on promote? | First promote: a new, empty production database. Later promotes: the same database stays. Never copied from dev | round 1 |
+| 4 | Spending cap in production? | Warn, and stop new deploys; running apps keep running. Can be changed later | Phase 8, item 3 |
+
+---|---|---|
+| 1 | Kill switch: does `ca stop-all` stop only prototype VMs, or production VMs too? | Phase 3, item 9 |
+| 2 | Custom domains: for prototypes too, or only in production? | Phase 3, item 8 |
+| 3 | Data on promote: production starts with an empty database, a copy of the prototype's data, or takes over the prototype's database? | round 1 |
+| 4 | Spending cap in production: pause the app, or only warn and stop new deploys? | Phase 8, item 3 |
 
 ---
 
@@ -515,20 +589,22 @@ access ends at once after removal; the history has an entry for every change.
 
 | # | Item | Mark | Code |
 |---|---|---|---|
-| 1 | **Usage metering:** VM-hours by size, GB of volume and storage, emails, builds | 🟢 | table `usage_events`; hourly job |
+| 1 | **Usage metering:** VM-hours by size, GB of volume and storage, emails, builds, for both sides (the host agent reports usage per VM owner) | 🟢 | table `usage_events`; hourly job |
 | 2 | **Plans and limits:** Free (2 apps), Pro (10), Scale (50), enforced on create and deploy. Premium: automatic backups with longer history, larger app sizes | 🟢 | `plans` config; checks in `routes.rs` |
-| 3 | **Spending cap, on by default:** at the cap, apps pause (sleep, Phase 7) and are never billed beyond it; `budgets:read` | 🟢 | budget job + pause through the host agent |
+| 3 | **Spending cap, on by default:** at the cap, prototype apps pause (sleep, Phase 7) and are never billed beyond it; production apps keep running, the customer is warned and new deploys are refused (decided 2026-12-22; the rule sits in the budget job, so it can be changed later); `budgets:read` | 🟢 | budget job + pause through the host agent |
 | 4 | **Payments:** Stripe customers, subscriptions, usage reporting | 🟠 Stripe account | `api/src/billing.rs` |
 | 5 | **Transactional email:** `POST /email/send`, a verified sender per app, MJML/HTML templates with preview, automatic DKIM/SPF/DMARC records, quotas, bounce handling | 🟠 SES/Postmark/Resend + DNS | `services/email.rs` (crate `mrml` for MJML); dev mailbox until then |
 | 6 | **Abuse controls:** card or phone check before always-on apps, CPU patterns typical of mining, new-domain phishing checks, suspension | 🟣 | `api/src/abuse.rs` + manual review |
 
+One account and one bill cover both sides.
+
 ## Later
 
-- **Graceful shutdown** (to-do, only after all phases are done; decided 2026-12-20): on a deploy, ask the old app to stop (SIGTERM) and let it finish its open
-  requests for up to ~30 s before its VM is removed; keep its database links until then. Today the old
-  VM is stopped at once. Most useful together with the edge proxy (Phase 3, item 7).
+- **Graceful shutdown for prototype deploys** (to-do, only after all phases are done; decided
+  2026-12-20): ask the old app to stop (SIGTERM) and let it finish its open requests for up to ~30 s
+  before its VM is removed. Today the old VM is stopped at once. Production gets it in Phase 7,
+  round 3.
 - **Backups of bucket files:** copy bucket by bucket, so one project's files can be restored alone.
-- Database replication and failover, point-in-time restore (WAL-G to S3).
 - Dashboard (Next.js).
 - Auth service for deployed apps (an OIDC issuer per project).
 - Preview environments per branch.
@@ -539,7 +615,8 @@ access ends at once after removal; the history has an entry for every change.
 
 ```
 1 ✅ ─► 1.5 ✅ ─► 2 ─► 3 ─► 4 ─► 5 ─► 6 ─► 7 ─► 8
-         │      │    │              │    └─ sleep needs snapshots + the edge proxy (3)
+         │      │    │              │    └─ production needs the VM owner, releases and the
+         │      │    │              │       edge proxy (3), and isolation (5); sleep needs snapshots
          │      │    │              └─ raw servers and command jobs need exec (5)
          │      │    └─ rollback and no-op need build artifacts (1.5)
          │      └─ volumes and durable VMs (2A) are reused by app volumes, sleep and raw servers
@@ -547,8 +624,8 @@ access ends at once after removal; the history has an entry for every change.
 ```
 
 Inside Phase 2: round 1 ✅ (Postgres, Valkey) → round 2 ✅ (MySQL, MongoDB apps, backups, app volumes,
-app size) → **round 3 built, checks to be run (blob storage)** → round 4
-planned (VMs that survive restarts) → round 5 planned (apps that call each other) → Phase 3. Round 3 reuses durable VMs,
+app size) → round 3 ✅ (blob storage) → **round 4
+built, checks to be run (VMs that survive restarts)** → round 5 planned (apps that call each other) → Phase 3. Round 3 reuses durable VMs,
 volumes, links and secrets from round 1; its browser links become public with Phase 3's proxy.
 
 If you want to put something in front of outside users sooner, swap 5 and 4: isolation first.
@@ -564,7 +641,7 @@ If you want to put something in front of outside users sooner, swap 5 and 4: iso
   backed up at all yet.
 - **Shared storage VM:** it holds the files of every project on the host. While it is down, none of
   them can read or write files.
-- **One host has no redundancy** until Phase 7, and no database failover until "Later".
+- **One host has no redundancy** until Phase 7, round 6, and no database failover until Phase 7, round 4.
 - **Firecracker testing:** everything marked 🔵 needs your sudo runs. Each phase's
   `phase_Tests` guide lists them.
 - **External services (🟠):** the code works locally, but going live needs your accounts and

@@ -20,7 +20,6 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use proto::{error_code, CreateVmRequest, ServiceInfo, ServiceKind, ServiceStatus, VmInfo, VmLink, VolumeMount, VolumeRequest, WorkloadKind};
 use scheduler::Host;
-use services::storage::VM_ID;
 use services::vm::{Engine, DATA_MOUNT};
 use services::{random_hex, Provisioned as Shared, ServicesMode};
 
@@ -249,11 +248,12 @@ async fn record(
 
 /// Reconcile: a database VM the host agent no longer has at all (its saved spec was lost) is
 /// created again, on its volume and its old IP. Does not wait for it. Returns whether it acted.
-/// Not while it is being removed: `row` may be older than that, so its status is read again.
+/// Not while it is being removed or after the kill switch: `row` may be older than that, so its
+/// status is read again.
 pub async fn repair(st: &AppState, row: &ServiceRow, host: &Host) -> Result<bool> {
     let Some(engine) = row.kind().and_then(services::vm::engine) else { return Ok(false) };
     match db::get_service(&st.db, &row.project, engine.kind).await? {
-        Some(now) if now.status != db::SERVICE_REMOVING => {}
+        Some(now) if now.status != db::SERVICE_REMOVING && now.status != db::SERVICE_STOPPED => {}
         _ => return Ok(false),
     }
     let (vm, _, created) = ensure_vm(st, &row.project, &engine, host).await?;
@@ -314,13 +314,12 @@ pub async fn info(st: &AppState, row: &ServiceRow) -> ServiceInfo {
             let agent = deploy::agent_url_for(st, row.host.as_deref()).await;
             Some(match hostagent::get_vm(&st.http, &agent, vm_id).await {
                 Ok(Some(vm)) => vm.state,
+                Ok(None) if row.status == db::SERVICE_STOPPED => "stopped".to_string(),
                 Ok(None) => "missing".to_string(),
                 Err(_) => "unknown (host agent unreachable)".to_string(),
             })
         }
-        (None, storage::MODE) => hostagent::get_vm(&st.http, &deploy::agent_url_for(st, row.host.as_deref()).await, VM_ID)
-            .await
-            .map_or(None, |vm| Some(vm.map_or("missing".into(), |vm| vm.state))),
+        (None, storage::MODE) => Some(storage::vm_state(st, row.host.as_deref()).await),
         _ => None,
     };
     let connection = match (engine, &row.ip) {
@@ -333,7 +332,7 @@ pub async fn info(st: &AppState, row: &ServiceRow) -> ServiceInfo {
     ServiceInfo {
         kind: row.kind().unwrap_or(ServiceKind::Postgres),
         mode: row.mode.clone(),
-        ready: row.status == "ready",
+        ready: row.status == "ready" && state.as_deref() != Some("stopped"),
         detail: row.detail.clone(),
         requested: row.requested,
         vm: row.vm_id.clone(),

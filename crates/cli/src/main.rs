@@ -141,6 +141,14 @@ enum Cmd {
         #[arg(long)]
         confirm: bool,
     },
+    /// Kill switch: stop every VM of every project (apps, databases, storage) and end running
+    /// deploys. Data, passwords and addresses are kept. Databases start again only with the next
+    /// deploy of their project.
+    StopAll {
+        /// Required.
+        #[arg(long, required = true)]
+        confirm: bool,
+    },
     /// List projects.
     Projects,
     /// List VMs on the host agent (debugging).
@@ -517,6 +525,31 @@ async fn run(cli: &Cli) -> Result<Output, Failure> {
             let what = if *delete_data { "data deleted; backups are kept until they expire" } else { "data kept" };
             Ok(Output::Message(format!("deleted {name} ({what})"), json!({ "deleted": name, "data_deleted": delete_data })))
         }
+        Cmd::StopAll { .. } => {
+            if cli.format == Format::Text {
+                eprintln!("stopping all VMs (databases get time to shut down cleanly)...");
+            }
+            let r = call(cli, &http, reqwest::Method::POST, "/admin/stop-all", None).await?;
+            let names = |key: &str| -> Vec<String> {
+                let list = r[key].as_array().into_iter().flatten();
+                list.filter_map(|v| v.as_str().map(str::to_owned)).collect()
+            };
+            let (unreachable, failed) = (names("unreachable_hosts"), names("failed"));
+            if !unreachable.is_empty() || !failed.is_empty() {
+                let mut body = r.clone();
+                body["error"] = json!(format!("not everything was stopped: hosts not reached {unreachable:?}, VMs left {failed:?}"));
+                body["code"] = json!(error_code::INTERNAL);
+                body["hint"] = json!("check that the host agent runs, then run the command again");
+                return Err(Failure { exit: 1, body });
+            }
+            let stopped = names("stopped");
+            let mut msg = format!("stopped {} VMs", stopped.len());
+            for id in &stopped {
+                msg.push_str(&format!("\n  {id}"));
+            }
+            msg.push_str("\nthe data is kept; `ca deploy NAME` starts a project again");
+            Ok(Output::Message(msg, r))
+        }
         Cmd::Projects => Ok(Output::Json(call(cli, &http, reqwest::Method::GET, "/projects", None).await?)),
         Cmd::Vms => {
             let url = format!("{}/vms", cli.hostagent);
@@ -667,6 +700,7 @@ mod tests {
         assert!(!parse(&["volume", "shop", "remove", "--delete-data"]));
         assert!(parse(&["volume", "shop", "remove"]));
         assert!(parse(&["volume", "shop", "add", "/data", "--size", "2G"]));
+        assert!(!parse(&["stop-all"]) && parse(&["stop-all", "--confirm"]));
         assert!(!parse(&["storage", "shop", "remove", "--delete-data"]));
         assert!(parse(&["storage", "shop", "remove", "--delete-data", "--confirm"]));
         assert!(parse(&["storage", "shop", "add", "--limit", "5G"]) && parse(&["storage", "shop"]));

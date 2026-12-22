@@ -33,6 +33,7 @@
 //!   DELETE /projects/{name}/backups/{id}
 //!   POST   /projects/{name}/backups/{id}/restore   replaces the data (restarts the VM)
 //!   POST   /admin/reconcile                  compare DB with host agents now
+//!   POST   /admin/stop-all                   the kill switch: stops every VM, keeps the data
 //!
 //! State lives in Postgres (`CA_DATABASE_URL`); migrations in `migrations/` run on start.
 //! Errors are `{"error", "code", "hint"}` (`proto::ErrorBody`, codes in `proto::error_code`).
@@ -51,15 +52,17 @@ pub mod jobs;
 pub mod reconcile;
 pub mod routes;
 pub mod secrets;
+pub mod stop_all;
 pub mod storage;
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use anyhow::Result;
 use scheduler::{Host, Scheduler};
 use sqlx::PgPool;
 use tokio::sync::{Mutex, Notify};
-use tokio::task::JoinHandle;
+use tokio::task::{AbortHandle, JoinHandle};
 
 pub use config::Config;
 
@@ -75,6 +78,11 @@ pub struct AppState {
     pub jobs_notify: Arc<Notify>,
     /// Held while a storage VM is created, repaired or removed ([`storage`]).
     pub storage_lock: Arc<Mutex<()>>,
+    /// Held during a reconcile and while the kill switch works, so that reconcile never starts
+    /// a VM again that is being stopped. Taken before `storage_lock`.
+    pub reconcile_lock: Arc<Mutex<()>>,
+    /// Deploys in progress, by deployment id; the kill switch ends them.
+    pub deploys: Arc<std::sync::Mutex<HashMap<String, AbortHandle>>>,
 }
 
 /// A started control plane. Dropping it stops its background tasks.
@@ -111,6 +119,8 @@ pub async fn start(cfg: Config) -> Result<Running> {
         http: reqwest::Client::new(),
         jobs_notify: Arc::new(Notify::new()),
         storage_lock: Arc::default(),
+        reconcile_lock: Arc::default(),
+        deploys: Arc::default(),
     };
 
     let recovered = jobs::recover_interrupted(&state.db).await?;

@@ -6,8 +6,10 @@
 
 mod client;
 mod models;
+mod process;
 mod vm;
 
 pub use client::Client;
 pub use models::*;
-pub use vm::{find_orphans, spawn_and_boot, stop_orphan, NetSpec, RunningVm, VmSpec, DEFAULT_BOOT_ARGS};
+pub use process::start_time;
+pub use vm::{adopt, find_orphans, spawn_and_boot, stop_orphan, NetSpec, RunningVm, VmSpec, DEFAULT_BOOT_ARGS};

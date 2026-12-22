@@ -1,0 +1,24 @@
+# Installed by scripts/install-services.sh. Settings: /etc/cloud-agent/hostagent.env
+[Unit]
+Description=cloud-agent host agent (Firecracker microVMs on this machine)
+After=network-online.target
+Wants=network-online.target
+# It needs a default route; on a machine that is offline it keeps trying.
+StartLimitIntervalSec=0
+
+[Service]
+EnvironmentFile=/etc/cloud-agent/hostagent.env
+ExecStart=/usr/local/lib/cloud-agent/ca-hostagent
+Restart=always
+RestartSec=3
+# Only the host agent gets the signal. The VMs stay, and the next host agent takes them over.
+KillMode=process
+# When the machine goes down, the host agent shuts all VMs down first. That takes a moment.
+TimeoutStopSec=150
+# One VM that runs out of memory must not stop the host agent.
+OOMPolicy=continue
+TasksMax=infinity
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

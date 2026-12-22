@@ -123,6 +123,14 @@ pub async fn complete(db: &PgPool, id: i64) -> Result<()> {
     Ok(())
 }
 
+async fn cancel(db: &PgPool, id: i64) -> Result<()> {
+    sqlx::query("UPDATE jobs SET state = 'cancelled', locked_at = NULL, updated_at = now() WHERE id = $1")
+        .bind(id)
+        .execute(db)
+        .await?;
+    Ok(())
+}
+
 /// Retries with a growing delay until `max_attempts`, then gives up.
 pub async fn fail(db: &PgPool, job: &Job, error: &str) -> Result<()> {
     let retry = job.attempts < job.max_attempts;
@@ -172,7 +180,14 @@ pub async fn run_one(st: &AppState) -> Result<bool> {
     tracing::info!(job = job.id, kind = %job.kind, project = %job.project, attempt = job.attempts, "job started");
     let result = match job.kind.as_str() {
         KIND_DEPLOY => match job.payload["deployment_id"].as_str() {
-            Some(id) => deploy::execute(st, id).await,
+            Some(id) => match run_deploy(st, id).await {
+                Some(result) => result,
+                None => {
+                    cancel(&st.db, job.id).await?;
+                    tracing::info!(job = job.id, "job ended by the kill switch");
+                    return Ok(true);
+                }
+            },
             None => Err(anyhow::anyhow!("deploy job without deployment_id")),
         },
         other => Err(anyhow::anyhow!("unknown job kind `{other}`")),
@@ -189,6 +204,35 @@ pub async fn run_one(st: &AppState) -> Result<bool> {
         }
     }
     Ok(true)
+}
+
+/// Runs a deploy as its own task, which the kill switch can end. None: it was ended.
+async fn run_deploy(st: &AppState, id: &str) -> Option<Result<()>> {
+    let task = tokio::spawn({
+        let (st, id) = (st.clone(), id.to_string());
+        async move { deploy::execute(&st, &id).await }
+    });
+    st.deploys.lock().expect("not poisoned").insert(id.to_string(), task.abort_handle());
+    let mut on_drop = EndOnDrop { st, id, task };
+    match (&mut on_drop.task).await {
+        Ok(result) => Some(result),
+        Err(e) if e.is_cancelled() => None,
+        Err(e) => Some(Err(anyhow::anyhow!("the deploy crashed: {e}"))),
+    }
+}
+
+/// If the worker itself is stopped, its deploy ends with it.
+struct EndOnDrop<'a> {
+    st: &'a AppState,
+    id: &'a str,
+    task: JoinHandle<Result<()>>,
+}
+
+impl Drop for EndOnDrop<'_> {
+    fn drop(&mut self) {
+        self.task.abort();
+        self.st.deploys.lock().expect("not poisoned").remove(self.id);
+    }
 }
 
 pub fn spawn_workers(st: &AppState) -> Vec<JoinHandle<()>> {

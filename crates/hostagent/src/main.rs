@@ -23,8 +23,12 @@
 //!   DELETE /backups/{id}
 //!   POST   /backups/{id}/restore  replace the volume's data; backs up the current data first
 //!
-//! Durable VMs (`CreateVmRequest.durable`, the databases) are saved in `<state>/specs/`, booted
-//! again when they exit and when the host agent starts, always on the same IP.
+//!   POST   /admin/stop-all      the kill switch: removes every VM, keeps the volumes
+//!
+//! VMs live on without the host agent: each is saved in `<state>/specs/`, and the next host agent
+//! takes it over. One that is not running then (after a reboot, or it crashed meanwhile) is
+//! booted again on the same IP, databases first. Durable VMs (`CreateVmRequest.durable`, the
+//! databases) are also booted again whenever they exit.
 
 mod backups;
 mod config;
@@ -34,7 +38,9 @@ mod specs;
 mod state;
 mod volumes;
 
-use anyhow::Result;
+use std::time::Duration;
+
+use anyhow::{Context, Result};
 use tracing_subscriber::EnvFilter;
 
 #[tokio::main]
@@ -46,43 +52,62 @@ async fn main() -> Result<()> {
     let cfg = config::Config::from_env()?;
     tracing::info!(?cfg, "starting host agent");
 
-    tokio::fs::create_dir_all(&cfg.work_dir).await?;
-    tokio::fs::create_dir_all(&cfg.artifacts_dir).await?;
-    tokio::fs::create_dir_all(&cfg.volumes_dir).await?;
-    tokio::fs::create_dir_all(&cfg.backups_dir).await?;
-    tokio::fs::create_dir_all(&cfg.specs_dir).await?;
+    // First of all: with a second host agent on this port, end here, before touching its VMs.
+    let listener = tokio::net::TcpListener::bind(&cfg.listen).await.with_context(|| format!("listening on {}", cfg.listen))?;
+
+    for dir in [&cfg.work_dir, &cfg.artifacts_dir, &cfg.volumes_dir, &cfg.backups_dir, &cfg.specs_dir] {
+        tokio::fs::create_dir_all(dir).await?;
+    }
     network::setup_host_networking(&cfg.protected_ports).await?;
 
     let state = state::AppState::new(cfg.clone());
-    // Before anything else: VMs an earlier host agent left running would hold their taps,
-    // IPs and volumes. Databases among them get the usual time to shut down cleanly.
-    for (pid, socket) in firecracker::find_orphans(&cfg.work_dir) {
-        tracing::warn!(pid, socket = %socket.display(), "stopping a VM left running by an earlier host agent");
-        let clean = firecracker::stop_orphan(pid, &socket, cfg.stop_grace).await;
-        tracing::info!(pid, clean, "stopped the leftover VM");
-    }
+    let restored = state.take_over_saved().await?;
+    tracing::info!(still_running = restored.running, booting_again = restored.down, "saved VMs");
+    network::sync_links(&state.active_links().await).await?;
     state.clean_leftovers().await;
-    let restored = state.restore_durable().await?;
-    if restored > 0 {
-        tracing::info!(vms = restored, "booting durable VMs (databases) again");
-    }
     let supervisor = state.spawn_supervisor();
     tracing::info!(images = ?state.images(), dir = %cfg.images_dir.display(), "runtime images");
-    let app = routes::router(state.clone());
 
-    let listener = tokio::net::TcpListener::bind(&cfg.listen).await?;
     tracing::info!("listening on http://{}", cfg.listen);
-    axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
-        .await?;
+    let (closing, mut closed) = tokio::sync::watch::channel(false);
+    let server = axum::serve(listener, routes::router(state.clone())).with_graceful_shutdown(async move {
+        shutdown_signal().await;
+        // At once: when the machine goes down, its VMs end too and must not be taken for crashed.
+        supervisor.abort();
+        let _ = closing.send(true);
+    });
+    tokio::select! {
+        done = server => done?,
+        // A build can take many minutes; its VM ends with the host agent.
+        _ = async {
+            let _ = closed.wait_for(|c| *c).await;
+            tokio::time::sleep(CLOSE_WITHIN).await;
+        } => tracing::warn!("requests are still open (a build?); not waiting for them"),
+    }
 
-    supervisor.abort();
-    state.shutdown_all().await;
+    state.finish_work().await;
+    if machine_is_going_down().await {
+        tracing::info!("the machine is going down: shutting all VMs down; they start again with it");
+        state.power_off().await;
+    } else {
+        tracing::info!("the VMs keep running; the next host agent takes them over");
+    }
     Ok(())
 }
 
-/// Ctrl-C (SIGINT), SIGTERM (`kill`, systemd) or SIGHUP (terminal closed): all stop the VMs
-/// cleanly. Firecracker runs in its own process group, so these reach only the host agent.
+/// How long open requests may take after the signal to end.
+const CLOSE_WITHIN: Duration = Duration::from_secs(20);
+
+/// systemd is stopping everything (reboot or power off), not just this service.
+async fn machine_is_going_down() -> bool {
+    match tokio::process::Command::new("systemctl").arg("is-system-running").output().await {
+        Ok(out) => out.stdout.starts_with(b"stopping"),
+        Err(_) => false,
+    }
+}
+
+/// Ctrl-C (SIGINT), SIGTERM (`kill`, systemd) or SIGHUP (terminal closed). Firecracker runs in
+/// its own session, so these reach only the host agent.
 async fn shutdown_signal() {
     use tokio::signal::unix::{signal, SignalKind};
     let mut term = signal(SignalKind::terminate()).expect("SIGTERM handler");
@@ -92,5 +117,5 @@ async fn shutdown_signal() {
         _ = term.recv() => "SIGTERM",
         _ = hup.recv() => "SIGHUP",
     };
-    tracing::info!(signal = name, "shutting down, stopping all VMs");
+    tracing::info!(signal = name, "closing");
 }

@@ -15,7 +15,7 @@ use serde_json::json;
 
 use crate::error::{ApiResult, AppError};
 use crate::reconcile::Report;
-use crate::{appvolume, auth, backups, db, dbvm, deploy, hostagent, jobs, reconcile, storage, AppState};
+use crate::{appvolume, auth, backups, db, dbvm, deploy, hostagent, jobs, reconcile, stop_all, storage, AppState};
 
 pub fn router(state: AppState) -> Router {
     Router::new()
@@ -37,9 +37,16 @@ pub fn router(state: AppState) -> Router {
         .route("/projects/{name}/backups/{id}", delete(delete_backup))
         .route("/projects/{name}/backups/{id}/restore", post(restore_backup))
         .route("/admin/reconcile", post(reconcile_now))
+        .route("/admin/stop-all", post(stop_everything))
         .route_layer(middleware::from_fn_with_state(state.clone(), auth::require_token))
         .route("/health", get(|| async { Json(json!({ "ok": true })) }))
         .with_state(state)
+}
+
+/// The kill switch. Runs to its end even if the caller disconnects.
+async fn stop_everything(State(st): State<AppState>) -> ApiResult<Json<stop_all::Report>> {
+    let task = tokio::spawn(async move { stop_all::run(&st).await });
+    Ok(Json(task.await.map_err(|e| anyhow::anyhow!("stopping all VMs failed: {e}"))??))
 }
 
 async fn list_projects(State(st): State<AppState>) -> ApiResult<Json<Vec<Project>>> {

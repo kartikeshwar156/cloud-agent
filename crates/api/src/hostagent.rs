@@ -3,7 +3,7 @@
 use anyhow::{Context, Result};
 use proto::{
     error_code, BackupInfo, BuildRequest, BuildResult, CreateBackupRequest, CreateVmRequest, LogsResponse,
-    ReadyResponse, ResizeVolumeRequest, RestoreResult, VmInfo, VolumeInfo, VolumeRequest,
+    ReadyResponse, ResizeVolumeRequest, RestoreResult, StopAllResult, VmInfo, VolumeInfo, VolumeRequest,
 };
 use reqwest::{Response, StatusCode};
 use serde::de::DeserializeOwned;
@@ -171,6 +171,16 @@ async fn json_or_refused<T: DeserializeOwned>(resp: Response) -> Result<T> {
     let text = resp.text().await.unwrap_or_default();
     let body: serde_json::Value = serde_json::from_str(&text).unwrap_or_default();
     Err(Refused { status, message: body["error"].as_str().map(str::to_owned).unwrap_or(text) }.into())
+}
+
+/// The kill switch of one host. Takes as long as its databases need to shut down.
+pub async fn stop_all(http: &reqwest::Client, agent_url: &str) -> Result<StopAllResult> {
+    let resp = http
+        .post(format!("{agent_url}/admin/stop-all"))
+        .send()
+        .await
+        .with_context(|| format!("calling the host agent at {agent_url}"))?;
+    json(resp).await
 }
 
 pub async fn list_vms(http: &reqwest::Client, agent_url: &str) -> Result<Vec<VmInfo>> {

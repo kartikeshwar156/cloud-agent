@@ -50,3 +50,24 @@ appip() {
 jsonget() {
   python3 -c 'import json,sys; print(json.load(sys.stdin)[sys.argv[1]])' "$1"
 }
+
+# probe PROJECT [SECONDS]: asks the app 5 times a second and counts the answers, e.g. probe shop 30
+probe() {
+  local url ok=0 bad=0 end
+  url="$(ca --format json status "$1" | python3 -c 'import json,sys; d=json.load(sys.stdin).get("deployment"); print(d["internal_url"] if d else "")')"
+  [ -n "$url" ] || { echo "$1 is not running"; return 1; }
+  end=$((SECONDS + ${2:-30}))
+  while [ $SECONDS -lt $end ]; do
+    if curl -sf -m 2 -o /dev/null "$url/"; then ok=$((ok + 1)); else bad=$((bad + 1)); fi
+    sleep 0.2
+  done
+  echo "$1: $ok answered, $bad failed"
+}
+
+# vmlist: one line per VM: name, state, address, process, how often it was booted again
+vmlist() {
+  curl -s localhost:7070/vms | python3 -c '
+import json, sys
+for v in json.load(sys.stdin):
+    print("%-24s %-11s %-13s pid %-8s restarts %s" % (v["id"], v["state"], v["guest_ip"], v["pid"], v["restarts"]))'
+}

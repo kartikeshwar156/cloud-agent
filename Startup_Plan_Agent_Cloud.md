@@ -200,9 +200,10 @@ Tools to expose (keep them coarse and safe):
 ### Phase 2 — Databases and storage (weeks 7–10)
 - [ ] Repo analyzer + manifest.
 - [ ] Shared Postgres cluster with per-project DB/role, env injection, nightly + WAL backups.
-- [x] Valkey, then FerretDB; S3-compatible bucket per project (built; manual checks of the bucket part to be run).
-- [ ] VMs that keep running when the host agent restarts; then several apps per project that call each
-  other (rounds 4 and 5 in `Notes/Phase_Based_Plan.md`).
+- [x] Valkey, then FerretDB; S3-compatible bucket per project (built and checked).
+- [x] VMs that keep running when the host agent restarts, systemd services, kill switch (round 4; built,
+  manual checks to be run).
+- [ ] Several apps per project that call each other (round 5 in `Notes/Phase_Based_Plan.md`).
 - Milestone: a Prisma + Postgres + Redis app deploys with zero manual config.
 
 ### Phase 3 — Agent interface (weeks 11–14)

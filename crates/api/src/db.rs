@@ -658,10 +658,12 @@ pub struct StorageNode {
     pub host: String,
     pub vm_id: String,
     pub net_index: i32,
+    /// By the kill switch; see [`mark_all_stopped`].
+    pub stopped: bool,
 }
 
 pub async fn get_storage_node(db: &PgPool, host: &str) -> Result<Option<StorageNode>> {
-    Ok(sqlx::query_as("SELECT host, vm_id, net_index FROM storage_nodes WHERE host = $1")
+    Ok(sqlx::query_as("SELECT host, vm_id, net_index, stopped FROM storage_nodes WHERE host = $1")
         .bind(host)
         .fetch_optional(db)
         .await?)
@@ -672,7 +674,7 @@ pub async fn record_storage_node(db: &PgPool, host: &str, vm: &VmInfo, size_mib:
         "INSERT INTO storage_nodes (host, vm_id, ip, net_index, size_mib) VALUES ($1, $2, $3, $4, $5)
          ON CONFLICT (host) DO UPDATE
          SET vm_id = EXCLUDED.vm_id, ip = EXCLUDED.ip, net_index = EXCLUDED.net_index,
-             size_mib = EXCLUDED.size_mib, updated_at = now()",
+             size_mib = EXCLUDED.size_mib, stopped = false, updated_at = now()",
     )
     .bind(host)
     .bind(&vm.id)
@@ -689,9 +691,31 @@ pub async fn delete_storage_node(db: &PgPool, host: &str) -> Result<()> {
     Ok(())
 }
 
+pub async fn set_storage_stopped(db: &PgPool, host: &str) -> Result<()> {
+    sqlx::query("UPDATE storage_nodes SET stopped = true, updated_at = now() WHERE host = $1")
+        .bind(host)
+        .execute(db)
+        .await?;
+    Ok(())
+}
+
+/// Does a deployed app (or a deploy in progress) use a bucket on `host`?
+pub async fn bucket_in_use(db: &PgPool, host: &str) -> Result<bool> {
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM service_instances s JOIN deployments d ON d.project = s.project
+         WHERE s.mode = 'bucket' AND s.host = $1 AND d.status IN ('provisioning', 'building', 'booting', 'running'))",
+    )
+    .bind(host)
+    .fetch_one(db)
+    .await?)
+}
+
+/// Not for a service that is being removed or was stopped: that status stays until a deploy
+/// records a new one.
 pub async fn set_service_status(db: &PgPool, project: &str, kind: ServiceKind, ready: bool, detail: &str) -> Result<()> {
     sqlx::query(
-        "UPDATE service_instances SET status = $3, detail = $4, updated_at = now() WHERE project = $1 AND kind = $2",
+        "UPDATE service_instances SET status = $3, detail = $4, updated_at = now()
+         WHERE project = $1 AND kind = $2 AND status NOT IN ('removing', 'stopped')",
     )
     .bind(project)
     .bind(kind_str(kind))
@@ -715,6 +739,56 @@ pub async fn mark_service_removing(db: &PgPool, project: &str, kind: &str) -> Re
     .bind(project)
     .bind(kind)
     .bind(SERVICE_REMOVING)
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
+/// `service_instances.status` of a database whose VM the kill switch stopped. Reconcile leaves it
+/// alone; the next deploy starts it and records a new status.
+pub const SERVICE_STOPPED: &str = "stopped";
+
+/// Deployment ids changed by [`mark_all_stopped`].
+pub struct MarkedStopped {
+    pub stopped: Vec<String>,
+    pub cancelled: Vec<String>,
+}
+
+/// The kill switch, first step: everything is recorded as stopped at once. Running deployments
+/// become `stopped`, those in the queue or in progress `cancelled`.
+pub async fn mark_all_stopped(db: &PgPool) -> Result<MarkedStopped> {
+    let mut tx = db.begin().await?;
+    sqlx::query("UPDATE jobs SET state = 'cancelled', updated_at = now() WHERE state = 'queued'").execute(&mut *tx).await?;
+    let cancelled = sqlx::query_scalar(
+        "UPDATE deployments SET status = 'cancelled', updated_at = now()
+         WHERE status IN ('queued', 'provisioning', 'building', 'booting') RETURNING id",
+    )
+    .fetch_all(&mut *tx)
+    .await?;
+    let stopped = sqlx::query_scalar(
+        "UPDATE deployments SET status = 'stopped', updated_at = now() WHERE status = 'running' RETURNING id",
+    )
+    .fetch_all(&mut *tx)
+    .await?;
+    sqlx::query(
+        "UPDATE service_instances SET status = $1, detail = 'stopped by stop-all; the next deploy starts it again',
+         updated_at = now() WHERE mode = 'vm' AND status <> $2",
+    )
+    .bind(SERVICE_STOPPED)
+    .bind(SERVICE_REMOVING)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query("UPDATE storage_nodes SET stopped = true, updated_at = now()").execute(&mut *tx).await?;
+    tx.commit().await?;
+    Ok(MarkedStopped { stopped, cancelled })
+}
+
+/// No project points at a deployment that is not running.
+pub async fn clear_stopped_current(db: &PgPool) -> Result<()> {
+    sqlx::query(
+        "UPDATE projects p SET current_deployment = NULL FROM deployments d
+         WHERE d.id = p.current_deployment AND d.status IN ('stopped', 'cancelled')",
+    )
     .execute(db)
     .await?;
     Ok(())
